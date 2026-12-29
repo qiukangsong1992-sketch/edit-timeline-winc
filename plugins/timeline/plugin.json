@@ -8,20 +8,47 @@
   "version": "0.1.0",
   "license": "MIT",
   "winc": ">=0.4.0",
-  "platforms": ["windows"],
+  "platforms": [
+    "windows"
+  ],
   "permissions": [
     "file",
-    { "kind": "process", "command": "${plugin:dir}/.winc-bin/edit-timeline-winc.exe" }
+    {
+      "kind": "process",
+      "command": "${plugin:dir}/.winc-bin/edit-timeline-winc.exe"
+    }
   ],
   "main": {
-    "command": "${plugin:dir}/.winc-bin/edit-timeline-winc.exe"
+    "command": "${plugin:dir}/.winc-bin/edit-timeline-winc.exe",
+    "binaries": {
+      "windows-arm64": {
+        "url": "https://github.com/qiukangsong1992-sketch/edit-timeline-winc/releases/download/v0.1.0/timeline-windows-arm64.zip",
+        "sha256": "0fd176f10923f338087fa94a8e8c1ce32975ea95d40250840cac5a0e8a4c9479",
+        "size": 1120778
+      },
+      "windows-x64": {
+        "url": "https://github.com/qiukangsong1992-sketch/edit-timeline-winc/releases/download/v0.1.0/timeline-windows-x64.zip",
+        "sha256": "02162fc2c16abf2eb82d38b7054e0cdeb99925cbb20d71e0bfe0318969a0041b",
+        "size": 1205810
+      }
+    }
   },
   "contributes": {
     "pages": [
-      { "id": "timeline", "title": "Codex 编辑时间线", "where": "sidebar", "icon": "winc:layers" }
+      {
+        "id": "timeline",
+        "title": "Codex 编辑时间线",
+        "where": "sidebar",
+        "icon": "winc:layers"
+      }
     ],
     "buttons": [
-      { "command": "page:karson1992.edit-timeline.timeline", "where": "tabBar", "title": "Codex 编辑时间线", "icon": "winc:layers" }
+      {
+        "command": "page:karson1992.edit-timeline.timeline",
+        "where": "tabBar",
+        "title": "Codex 编辑时间线",
+        "icon": "winc:layers"
+      }
     ]
   }
 }
