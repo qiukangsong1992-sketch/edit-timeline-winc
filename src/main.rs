@@ -20,7 +20,9 @@ fn workspace(root: &Path) -> Result<PathBuf> {
 
 fn hook() -> Result<()> {
     let mut body = Vec::new();
-    io::stdin().take(8 * 1024 * 1024 + 1).read_to_end(&mut body)?;
+    io::stdin()
+        .take(8 * 1024 * 1024 + 1)
+        .read_to_end(&mut body)?;
     ensure!(body.len() <= 8 * 1024 * 1024, "Hook 输入过大");
     let event: Value = serde_json::from_slice(&body)?;
     let cwd = Path::new(event["cwd"].as_str().context("缺少 cwd")?).canonicalize()?;
@@ -31,8 +33,8 @@ fn hook() -> Result<()> {
         if dir.join("enabled").is_file() {
             let mut db = history::open(&dir)?;
             capture::record(&mut db, root, &cwd, &event)?;
-            if event["hook_event_name"]=="PostToolUse" {
-                std::fs::write(dir.join("updated"),b"1")?;
+            if event["hook_event_name"] == "PostToolUse" {
+                std::fs::write(dir.join("updated"), b"1")?;
             }
             break;
         }

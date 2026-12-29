@@ -15,7 +15,8 @@ jobs:
       - name: Resolve dependencies and format
         shell: pwsh
         run: |
-          if (!(Test-Path Cargo.lock)) { cargo generate-lockfile }
+          cargo fetch --locked
+          if ($LASTEXITCODE) { exit 1 }
           cargo fmt --all
           if ($LASTEXITCODE) { exit 1 }
       - uses: actions/upload-artifact@v4
@@ -30,7 +31,7 @@ jobs:
         run: |
           rustup target add aarch64-pc-windows-msvc
           if ($LASTEXITCODE) { exit 1 }
-          cargo test --locked --release
+          cargo test --locked --release -- --test-threads=1
           if ($LASTEXITCODE) { exit 1 }
           cargo build --locked --release
           if ($LASTEXITCODE) { exit 1 }
