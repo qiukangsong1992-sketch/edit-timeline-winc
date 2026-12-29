@@ -1,0 +1,44 @@
+name: Windows
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['src/**', 'tests/**', 'Cargo.*', '.github/workflows/windows.yml', 'scripts/**']
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - name: Resolve dependencies and format
+        shell: pwsh
+        run: |
+          if (!(Test-Path Cargo.lock)) { cargo generate-lockfile }
+          cargo fmt --all
+          if ($LASTEXITCODE) { exit 1 }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: formatted
+          path: |
+            Cargo.lock
+            src/
+            tests/
+      - name: Test and build
+        shell: pwsh
+        run: |
+          rustup target add aarch64-pc-windows-msvc
+          if ($LASTEXITCODE) { exit 1 }
+          cargo test --locked --release
+          if ($LASTEXITCODE) { exit 1 }
+          cargo build --locked --release
+          if ($LASTEXITCODE) { exit 1 }
+          cargo build --locked --release --target aarch64-pc-windows-msvc
+          if ($LASTEXITCODE) { exit 1 }
+          ./scripts/package.ps1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: release/
+          if-no-files-found: error

@@ -1,0 +1,4 @@
+/target/
+/release/
+/plugins/timeline/.winc-bin/
+*.sqlite*

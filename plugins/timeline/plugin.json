@@ -1,0 +1,27 @@
+{
+  "$schema": "https://winc.si/schema/plugin.schema.json",
+  "manifestVersion": 1,
+  "type": "code",
+  "id": "karson1992.edit-timeline",
+  "name": "Edit Timeline for Codex",
+  "description": "按 Codex 回合记录文件变化，查看差异、恢复文件或撤销恢复。",
+  "version": "0.1.0",
+  "license": "MIT",
+  "winc": ">=0.4.0",
+  "platforms": ["windows"],
+  "permissions": [
+    "file",
+    { "kind": "process", "command": "${plugin:dir}/.winc-bin/edit-timeline-winc.exe" }
+  ],
+  "main": {
+    "command": "${plugin:dir}/.winc-bin/edit-timeline-winc.exe"
+  },
+  "contributes": {
+    "pages": [
+      { "id": "timeline", "title": "Codex 编辑时间线", "where": "sidebar", "icon": "winc:layers" }
+    ],
+    "buttons": [
+      { "command": "page:karson1992.edit-timeline.timeline", "where": "tabBar", "title": "Codex 编辑时间线", "icon": "winc:layers" }
+    ]
+  }
+}
