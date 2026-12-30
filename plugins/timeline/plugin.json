@@ -25,14 +25,14 @@
     "command": "${plugin:dir}/.winc-bin/edit-timeline-winc.exe",
     "binaries": {
       "windows-arm64": {
-        "url": "https://github.com/qiukangsong1992-sketch/edit-timeline-winc/releases/download/v0.1.1/timeline-windows-arm64.zip",
-        "sha256": "43f93b28f866066f10367ebc5209a6e8a4aee95bd5643912f8329c115c48a07a",
-        "size": 1351880
+        "url": "https://github.com/qiukangsong1992-sketch/edit-timeline-winc/releases/download/v0.1.2/timeline-windows-arm64.zip",
+        "sha256": "d84b60896421c378141087e153d29657403e8a24d80e1c29f1c3a866b5fd0785",
+        "size": 1406607
       },
       "windows-x64": {
-        "url": "https://github.com/qiukangsong1992-sketch/edit-timeline-winc/releases/download/v0.1.1/timeline-windows-x64.zip",
-        "sha256": "04bc76ca77245818e00b11a7436abae72e305bebf7e1c1b023b8b3bda8d7fb35",
-        "size": 1451293
+        "url": "https://github.com/qiukangsong1992-sketch/edit-timeline-winc/releases/download/v0.1.2/timeline-windows-x64.zip",
+        "sha256": "47f39b42ce3d445dde55a14d7c380eb98d2680070b84c9fb96a211e3c9144034",
+        "size": 1519538
       }
     }
   },
