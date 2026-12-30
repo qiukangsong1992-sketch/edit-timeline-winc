@@ -1,15 +1,19 @@
+use crate::config::{self, Exclusions};
 use crate::history::{self, Change, Changes};
 use anyhow::{ensure, Context, Result};
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection};
 use serde_json::Value;
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     fs,
     io::Read,
     path::{Component, Path, PathBuf},
-    time::Instant,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+    time::{Duration, Instant},
 };
-use walkdir::WalkDir;
 
 pub const LIMIT: usize = 1024 * 1024;
 type Index = BTreeMap<String, String>;
@@ -102,12 +106,18 @@ pub fn read_text(path: &Path) -> Result<Option<Vec<u8>>> {
     Ok(Some(bytes))
 }
 
-fn targets(event: &Value, root: &Path, cwd: &Path) -> Option<BTreeSet<String>> {
-    if event["tool_name"] != "apply_patch" {
-        return None;
+// 提示词仅用于关联回合，工具事件只接收 Codex 的原生补丁。
+pub fn accepts(event: &Value) -> bool {
+    match event["hook_event_name"].as_str() {
+        Some("UserPromptSubmit") => true,
+        Some("PreToolUse" | "PostToolUse") => event["tool_name"] == "apply_patch",
+        _ => false,
     }
-    let command = event["tool_input"]["command"].as_str()?;
-    if !command.contains("*** End Patch") {
+}
+
+fn targets(event: &Value, root: &Path, cwd: &Path) -> Option<BTreeSet<String>> {
+    let command = event["tool_input"]["command"].as_str()?.trim();
+    if command.lines().next()? != "*** Begin Patch" || command.lines().last()? != "*** End Patch" {
         return None;
     }
     let mut names = BTreeSet::new();
@@ -129,9 +139,15 @@ fn targets(event: &Value, root: &Path, cwd: &Path) -> Option<BTreeSet<String>> {
         .iter()
         .find_map(|prefix| line.strip_prefix(prefix))?;
         // canonicalize 会在 Windows 路径前添加长路径前缀，补丁里的绝对路径通常没有。
+        if name.trim().is_empty() {
+            return None;
+        }
         let path = cwd.join(name.trim().replace('/', "\\"));
         let plain_root = root.to_str()?.trim_start_matches(r"\\?\");
-        let relative = path.strip_prefix(root).or_else(|_| path.strip_prefix(plain_root)).ok()?;
+        let relative = path
+            .strip_prefix(root)
+            .or_else(|_| path.strip_prefix(plain_root))
+            .ok()?;
         if relative
             .components()
             .any(|p| !matches!(p, Component::Normal(_)))
@@ -147,153 +163,276 @@ fn targets(event: &Value, root: &Path, cwd: &Path) -> Option<BTreeSet<String>> {
     }
 }
 
-fn scan(
-    db: &Connection,
+// 只读取补丁声明的路径。文件名、长度和时间戳相同也可能是不同内容，必须重新校验正文。
+fn read_targets(
+    cache: &mut Collector,
     root: &Path,
-    selected: Option<BTreeSet<String>>,
-    pre: bool,
+    selected: &BTreeSet<String>,
     old: &Index,
+    exclusions: &Exclusions,
 ) -> Result<Index> {
     let start = Instant::now();
     let mut index = Index::new();
     let mut size = 0usize;
-    let mut visit = |name: String, bytes: Vec<u8>| -> Result<()> {
-        ensure!(start.elapsed().as_secs() < 9, "扫描超时，已放弃本次记录");
-        ensure!(bytes.len() <= LIMIT, "文件超过大小限制");
+    let mut compressor = None;
+    for name in selected {
+        ensure!(!cache.stopped.load(Ordering::Relaxed), "项目已关闭");
+        ensure!(start.elapsed().as_secs() < 9, "读取补丁文件超时");
+        let Ok(path) = safe_path(root, Path::new(name)) else {
+            ensure!(!old.contains_key(name), "目标路径已变更");
+            continue;
+        };
+        if config::blocked(&path, exclusions) {
+            continue;
+        }
+        let Some(bytes) = read_text(&path)? else {
+            continue;
+        };
         size += bytes.len();
-        ensure!(size <= 256 * 1024 * 1024, "本次工作区扫描超过 256 MiB");
+        ensure!(size <= 256 * LIMIT, "本次补丁超过 256 MiB");
+
         let hash = digest(&bytes);
-        if pre || old.get(&name) != Some(&hash) {
-            history::snapshot(db, &hash, &bytes)?;
+        if !cache.bodies.contains_key(&hash) {
+            if compressor.is_none() {
+                compressor = Some(zstd::bulk::Compressor::new(1)?);
+            }
+            let body = compressor
+                .as_mut()
+                .unwrap()
+                .compress(&bytes)?
+                .into_boxed_slice();
+            // 限额优先留给正在处理的补丁，不让可复用缓存挤占本次需要的空间。
+            if cache.bytes + body.len() > 64 * LIMIT && !cache.recent.is_empty() {
+                cache.recent.clear();
+                let keep: BTreeSet<_> = index.values().chain(old.values()).collect();
+                cache.release_except(&keep);
+            }
+            ensure!(
+                cache.bytes + body.len() <= 64 * LIMIT,
+                "临时快照超过 64 MiB，已放弃本次记录"
+            );
+            cache.bytes += body.len();
+            cache.bodies.insert(hash.clone(), body);
         }
-        index.insert(name, hash);
-        Ok(())
-    };
-    if let Some(names) = selected {
-        for name in names {
-            if let Ok(path) = safe_path(root, Path::new(&name)) {
-                if let Some(data) = read_text(&path)? {
-                    visit(name, data)?;
-                }
-            } else {
-                ensure!(!old.contains_key(&name), "目标路径已变更");
-            }
-        }
-    } else {
-        let entries = WalkDir::new(root)
-            .follow_links(false)
-            .into_iter()
-            .filter_entry(|e| {
-                e.depth() == 0
-                    || (!excluded(&e.file_name().to_string_lossy())
-                        && e.metadata().is_ok_and(|m| !link(&m)))
-            });
-        for entry in entries {
-            let entry = entry?;
-            if !entry.file_type().is_file() {
-                continue;
-            }
-            let path = entry.path();
-            let name = path
-                .strip_prefix(root)?
-                .to_str()
-                .context("路径无法编码")?
-                .to_owned();
-            let meta = entry.metadata()?;
-            if meta.len() > LIMIT as u64 {
-                ensure!(!old.contains_key(&name), "文件变为超限大小");
-                continue;
-            }
-            let file = fs::File::open(path)?;
-            let mut bytes = Vec::new();
-            file.take(LIMIT as u64 + 1).read_to_end(&mut bytes)?;
-            ensure!(start.elapsed().as_secs() < 9, "扫描超时");
-            if bytes.contains(&0) || std::str::from_utf8(&bytes).is_err() {
-                ensure!(!old.contains_key(&name), "文件变为二进制");
-                continue;
-            }
-            visit(name, bytes)?;
-        }
+        index.insert(name.clone(), hash);
     }
     Ok(index)
 }
 
-pub fn record(db: &mut Connection, root: &Path, cwd: &Path, event: &Value) -> Result<()> {
-    let field = |key: &str| {
-        event[key]
-            .as_str()
-            .filter(|s| !s.is_empty())
-            .context("缺少事件标识")
-    };
-    let id = digest(format!("{}\0{}", field("session_id")?, field("turn_id")?).as_bytes());
-    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    if event["hook_event_name"] == "UserPromptSubmit" {
-        let prompt: String = event["prompt"]
-            .as_str()
-            .unwrap_or_default()
-            .chars()
-            .take(4096)
+struct Pending {
+    created: Instant,
+    before: Index,
+    selected: BTreeSet<String>,
+    exclusions: Exclusions,
+}
+
+// 同一工作区只有一个接收端。多个并行命令可以共用相同内容的压缩快照。
+#[derive(Default)]
+pub struct Collector {
+    pending: BTreeMap<String, Pending>,
+    bodies: BTreeMap<String, Box<[u8]>>,
+    // 只给最近补丁的结束状态续期。索引和进行中的补丁共用 bodies，不复制正文。
+    recent: VecDeque<(String, Instant)>,
+    prompts: BTreeMap<String, (String, Instant)>,
+    bytes: usize,
+    epoch: i64,
+    pub stopped: Arc<AtomicBool>,
+}
+
+impl Collector {
+    fn release_except(&mut self, in_use: &BTreeSet<&String>) {
+        let keep: BTreeSet<_> = self
+            .pending
+            .values()
+            .flat_map(|p| p.before.values())
+            .chain(self.recent.iter().map(|(hash, _)| hash))
             .collect();
-        tx.execute(
-            "INSERT INTO turns(id,time,prompt) VALUES(?,unixepoch()*1000,?)
-                    ON CONFLICT(id) DO UPDATE SET prompt=excluded.prompt",
-            params![id, prompt],
-        )?;
-        history::cleanup(&tx)?;
-    } else {
-        let tool = format!("{id}:{}", field("tool_use_id")?);
-        if tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM done WHERE id=?)",
-            [&tool],
-            |r| r.get::<_, bool>(0),
-        )? {
-            return Ok(());
-        }
-        let pre = event["hook_event_name"] == "PreToolUse";
-        let pending: Option<String> = tx
-            .query_row("SELECT files FROM pending WHERE id=?", [&tool], |r| {
-                r.get(0)
-            })
-            .optional()?;
-        if pre && pending.is_some() {
-            return Ok(());
-        }
-        if !pre && (pending.is_none() || event["hook_event_name"] != "PostToolUse") {
-            return Ok(());
-        }
-        let (before, selected): (Index, Option<BTreeSet<String>>) = match pending {
-            Some(raw) => serde_json::from_str(&raw)?,
-            None => (Index::new(), targets(event, root, cwd)),
-        };
-        let after = scan(&tx, root, selected.clone(), pre, &before)?;
-        if pre {
-            tx.execute(
-                "INSERT INTO pending VALUES(?,unixepoch(),?)",
-                params![tool, serde_json::to_string(&(after, selected))?],
-            )?;
-        } else {
-            let mut changes = Changes::new();
-            for key in before.keys().chain(after.keys()) {
-                if before.get(key) != after.get(key) {
-                    changes.insert(
-                        key.clone(),
-                        Change {
-                            before: before.get(key).cloned(),
-                            after: after.get(key).cloned(),
-                        },
-                    );
-                }
+        self.bodies
+            .retain(|hash, _| keep.contains(hash) || in_use.contains(hash));
+        self.bytes = self.bodies.values().map(|body| body.len()).sum();
+    }
+
+    // 保留最近使用的 128 份压缩正文，合计最多 8 MiB，计入 64 MiB 总上限。
+    fn remember(&mut self, after: &Index) {
+        let now = Instant::now();
+        for hash in after.values() {
+            self.recent.retain(|(key, _)| key != hash);
+            self.recent.push_back((hash.clone(), now));
+            if self.recent.len() > 128 {
+                self.recent.pop_front();
             }
-            if !changes.is_empty() {
-                history::save(&tx, &id, changes)?;
-            }
-            tx.execute("DELETE FROM pending WHERE id=?", [&tool])?;
-            tx.execute("INSERT INTO done VALUES(?,unixepoch())", [&tool])?;
-            history::cleanup(&tx)?;
+        }
+        let mut size: usize = self
+            .recent
+            .iter()
+            .map(|(key, _)| self.bodies[key].len())
+            .sum();
+        while size > 8 * LIMIT {
+            let (key, _) = self.recent.pop_front().unwrap();
+            size -= self.bodies[&key].len();
         }
     }
-    tx.commit()?;
-    Ok(())
+
+    pub fn has_cached_data(&self) -> bool {
+        !self.pending.is_empty() || !self.recent.is_empty() || !self.prompts.is_empty()
+    }
+
+    pub fn expire(&mut self, db: &Connection) -> Result<()> {
+        let epoch = history::epoch(db)?;
+        if self.epoch != epoch {
+            self.pending.clear();
+            self.recent.clear();
+            self.prompts.clear();
+            self.epoch = epoch;
+        }
+        self.recent
+            .retain(|(_, at)| at.elapsed() < Duration::from_secs(300));
+        self.prompts
+            .retain(|_, (_, at)| at.elapsed() < Duration::from_secs(1800));
+        self.pending
+            .retain(|_, p| p.created.elapsed() < Duration::from_secs(1800));
+        self.release_except(&BTreeSet::new());
+        Ok(())
+    }
+
+    pub fn record(
+        &mut self,
+        db: &mut Connection,
+        root: &Path,
+        cwd: &Path,
+        event: &Value,
+        exclusions: &Exclusions,
+        limits: crate::retention::Limits,
+    ) -> Result<bool> {
+        if !accepts(event) {
+            return Ok(false);
+        }
+        self.expire(db)?;
+        let field = |key: &str| {
+            event[key]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .context("缺少事件标识")
+        };
+        let id = digest(format!("{}\0{}", field("session_id")?, field("turn_id")?).as_bytes());
+        if event["hook_event_name"] == "UserPromptSubmit" {
+            let prompt: String = event["prompt"]
+                .as_str()
+                .unwrap_or_default()
+                .chars()
+                .take(4096)
+                .collect();
+            // 没有实际文件修改的回合不写入提示词。
+            self.prompts.insert(id, (prompt, Instant::now()));
+            if self.prompts.len() > 64 {
+                let oldest = self
+                    .prompts
+                    .iter()
+                    .min_by_key(|(_, (_, at))| *at)
+                    .unwrap()
+                    .0
+                    .clone();
+                self.prompts.remove(&oldest);
+            }
+            let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            history::cleanup(&tx, limits)?;
+            tx.commit()?;
+            return Ok(false);
+        }
+        let tool = format!("{id}:{}", field("tool_use_id")?);
+        let result = match event["hook_event_name"].as_str() {
+            Some("PreToolUse") => {
+                let done = db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM done WHERE id=?)",
+                    [&tool],
+                    |r| r.get::<_, bool>(0),
+                )?;
+                if done || self.pending.contains_key(&tool) {
+                    return Ok(false);
+                }
+                ensure!(self.pending.len() < 32, "等待中的工具调用过多");
+                // 补丁不完整或包含越界路径时跳过，绝不回退到遍历整个项目。
+                let Some(selected) = targets(event, root, cwd) else {
+                    return Ok(false);
+                };
+                read_targets(self, root, &selected, &Index::new(), exclusions).map(|before| {
+                    self.pending.insert(
+                        tool,
+                        Pending {
+                            created: Instant::now(),
+                            before,
+                            selected,
+                            exclusions: exclusions.clone(),
+                        },
+                    );
+                    false
+                })
+            }
+            Some("PostToolUse") => self.finish(db, root, &id, &tool, exclusions, limits),
+            _ => Ok(false),
+        };
+        // 成功、超时、读取出错都要释放本次不再引用的内容。
+        self.release_except(&BTreeSet::new());
+        result
+    }
+
+    fn finish(
+        &mut self,
+        db: &mut Connection,
+        root: &Path,
+        id: &str,
+        tool: &str,
+        exclusions: &Exclusions,
+        limits: crate::retention::Limits,
+    ) -> Result<bool> {
+        let Some(pending) = self.pending.remove(tool) else {
+            return Ok(false);
+        };
+        if &pending.exclusions != exclusions {
+            return Ok(false);
+        }
+        let before = pending.before;
+        let after = read_targets(self, root, &pending.selected, &before, exclusions)?;
+        self.remember(&after);
+        let mut changes = Changes::new();
+        for key in before.keys().chain(after.keys()) {
+            if before.get(key) != after.get(key) {
+                changes.insert(
+                    key.clone(),
+                    Change {
+                        before: before.get(key).cloned(),
+                        after: after.get(key).cloned(),
+                    },
+                );
+            }
+        }
+        if changes.is_empty() || self.stopped.load(Ordering::Relaxed) {
+            return Ok(false);
+        }
+
+        // 读取补丁期间不占写锁。清空历史和提交在同一个写事务边界上核对，防止旧内容重新出现。
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        if self.epoch != history::epoch(&tx)? {
+            return Ok(false);
+        }
+        for change in changes.values() {
+            for hash in change.before.iter().chain(change.after.iter()) {
+                history::snapshot(&tx, hash, &self.bodies[hash])?;
+            }
+        }
+        history::save(&tx, id, changes)?;
+        if let Some((prompt, _)) = self.prompts.get(id) {
+            tx.execute("UPDATE turns SET prompt=? WHERE id=?", params![prompt, id])?;
+        }
+        tx.execute("INSERT INTO done VALUES(?,unixepoch())", [tool])?;
+        history::cleanup(&tx, limits)?;
+        if self.stopped.load(Ordering::Relaxed) {
+            return Ok(false);
+        }
+        tx.commit()?;
+        self.prompts.remove(id);
+        Ok(true)
+    }
 }
 
 #[cfg(test)]
@@ -304,44 +443,204 @@ mod tests {
     #[test]
     fn skips_unsafe_paths_and_private_files() {
         let temp = tempfile::tempdir().unwrap();
-        for name in ["../outside", "C:\\outside", ".env.local", "id_ed25519", "a.txt:ads"] {
+        for name in [
+            "../outside",
+            "C:\\outside",
+            ".env.local",
+            "id_ed25519",
+            "a.txt:ads",
+        ] {
             assert!(safe_path(temp.path(), Path::new(name)).is_err());
         }
     }
 
     #[test]
-    fn scan_and_restore_add_delete_with_conflict() -> Result<()> {
+    fn patch_and_restore_add_delete_with_conflict() -> Result<()> {
         let tmp = tempfile::tempdir()?;
         let root = tmp.path().join("demo");
         fs::create_dir(&root)?;
-        let mut db = history::open(&tmp.path().join("db"))?;
+        let dir = tmp.path().join("db");
+        let mut db = history::open(&dir)?;
+        let mut collector = Collector::default();
+        let limits = crate::retention::Limits::default();
         let mut event = json!({
             "hook_event_name":"PreToolUse", "session_id":"session", "turn_id":"turn",
-            "tool_use_id":"tool", "tool_name":"Bash"
+            "tool_use_id":"tool", "tool_name":"apply_patch",
+            "tool_input":{"command":"*** Begin Patch\n*** Delete File: removed\n*** Update File: edited\n*** Add File: added\n*** End Patch"}
         });
         fs::write(root.join("removed"), "old")?;
         fs::write(root.join("edited"), "original")?;
-        record(&mut db, &root, &root, &event)?;
-        history::cleanup(&db)?;
+        collector.record(&mut db, &root, &root, &event, &Exclusions::new(), limits)?;
+        history::cleanup(&db, limits)?;
         fs::remove_file(root.join("removed"))?;
         fs::write(root.join("added"), "new")?;
         fs::write(root.join("edited"), "tool")?;
         fs::write(root.join(".env"), "ignored")?;
         event["hook_event_name"] = json!("PostToolUse");
-        record(&mut db, &root, &root, &event)?;
+        collector.record(&mut db, &root, &root, &event, &Exclusions::new(), limits)?;
         let turns = history::list(&db)?;
         assert_eq!(turns[0].files.len(), 3);
         fs::write(root.join("edited"), "manual")?;
-        history::restore(&mut db, &root, &turns[0], None)?;
+        history::restore(&mut db, &root, &turns[0], None, limits)?;
         assert_eq!(fs::read_to_string(root.join("edited"))?, "manual");
         assert_eq!(fs::read_to_string(root.join("removed"))?, "old");
         assert!(!root.join("added").exists());
 
-        let undo = history::list(&db)?.into_iter().find(|t| t.id.starts_with("restore-")).unwrap();
+        let undo = history::list(&db)?
+            .into_iter()
+            .find(|t| t.id.starts_with("restore-"))
+            .unwrap();
         assert_eq!(undo.files.len(), 2);
-        history::restore(&mut db, &root, &undo, None)?;
+        history::restore(&mut db, &root, &undo, None, limits)?;
         assert_eq!(fs::read_to_string(root.join("added"))?, "new");
         assert!(!root.join("removed").exists());
         Ok(())
+    }
+
+    #[test]
+    fn pending_memory_is_shared_and_invalidated_on_clear() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path().join("demo");
+        fs::create_dir(&root)?;
+        let dir = tmp.path().join("db");
+        let mut db = history::open(&dir)?;
+        let mut cache = Collector::default();
+        let excluded = Exclusions::new();
+        let limits = crate::retention::Limits::default();
+        fs::write(root.join("one.txt"), "same")?;
+        fs::write(root.join("two.txt"), "same")?;
+        let mut event = json!({
+            "hook_event_name":"PreToolUse", "session_id":"s","turn_id":"t",
+            "tool_use_id":"call1","tool_name":"apply_patch",
+            "tool_input":{"command":"*** Begin Patch\n*** Update File: one.txt\n*** Update File: two.txt\n*** End Patch"}
+        });
+        cache.record(&mut db, &root, &root, &event, &excluded, limits)?;
+        event["tool_use_id"] = json!("call2");
+        cache.record(&mut db, &root, &root, &event, &excluded, limits)?;
+        assert_eq!(cache.pending.len(), 2);
+        assert_eq!(cache.bodies.len(), 1);
+        assert!(cache.bytes > 0);
+        for p in cache.pending.values_mut() {
+            p.created -= Duration::from_secs(1801);
+        }
+        cache.expire(&db)?;
+        assert!(!cache.has_cached_data());
+        assert_eq!(cache.bytes, 0);
+
+        cache.record(&mut db, &root, &root, &event, &excluded, limits)?;
+        crate::retention::clear(tmp.path(), &dir, crate::retention::Scope::Current)?;
+        fs::write(root.join("one.txt"), "changed after clear")?;
+        event["hook_event_name"] = json!("PostToolUse");
+        assert!(!cache.record(&mut db, &root, &root, &event, &excluded, limits)?);
+        assert_eq!(cache.bytes, 0);
+        assert_eq!(history::count(&db)?, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn unrelated_events_and_invalid_patches_have_no_fallback() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let root = home.path().join("demo");
+        fs::create_dir(&root)?;
+        fs::write(root.join("unrelated"), "unchanged")?;
+        let mut db = history::open(&home.path().join("db"))?;
+        let mut cache = Collector::default();
+        let mut event = json!({
+            "hook_event_name":"PreToolUse", "session_id":"s", "turn_id":"t", "tool_use_id":"a",
+            "tool_name":"Bash", "tool_input":{"command":"*** Begin Patch\n*** Update File: unrelated\n*** End Patch"}
+        });
+        let limits = crate::retention::Limits::default();
+        let excluded = Exclusions::new();
+        for tool in ["Bash", "exec_command", "mcp__tool", "apply_patch_extra"] {
+            event["tool_name"] = json!(tool);
+            assert!(!accepts(&event));
+            cache.record(&mut db, &root, &root, &event, &excluded, limits)?;
+        }
+        event["tool_name"] = json!("apply_patch");
+        for cmd in [
+            "pwd",
+            "*** Begin Patch\n*** Update File: unrelated",
+            "*** Begin Patch\n*** Unknown: unrelated\n*** End Patch",
+            "*** Begin Patch\n*** End Patch",
+        ] {
+            event["tool_input"]["command"] = json!(cmd);
+            cache.record(&mut db, &root, &root, &event, &excluded, limits)?;
+        }
+        assert!(!cache.has_cached_data());
+        assert!(cache.bodies.is_empty());
+        assert_eq!(history::count(&db)?, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn cache_reuses_verified_contents_and_detects_equal_size_manual_edits() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let root = home.path().join("demo");
+        fs::create_dir(&root)?;
+        let file = root.join("a.txt");
+        fs::write(&file, "old")?;
+        let mut db = history::open(&home.path().join("db"))?;
+        let mut cache = Collector::default();
+        let limits = crate::retention::Limits::default();
+        let excluded = Exclusions::new();
+        let mut event = json!({
+            "hook_event_name":"UserPromptSubmit","prompt":"first","session_id":"s","turn_id":"t1","tool_use_id":"1",
+            "tool_name":"apply_patch", "tool_input":{"command":"*** Begin Patch\n*** Update File: a.txt\n*** End Patch"}
+        });
+        cache.record(&mut db, &root, &root, &event, &excluded, limits)?;
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM turns", [], |r| r.get::<_, i64>(0))?,
+            0
+        );
+        event["hook_event_name"] = json!("PreToolUse");
+        cache.record(&mut db, &root, &root, &event, &excluded, limits)?;
+        fs::write(&file, "new")?;
+        event["hook_event_name"] = json!("PostToolUse");
+        cache.record(&mut db, &root, &root, &event, &excluded, limits)?;
+        assert_eq!(history::list(&db)?[0].prompt, "first");
+        let hash = digest(b"new");
+        let cached = cache.bodies[&hash].as_ptr();
+
+        event["tool_use_id"] = json!("2");
+        event["hook_event_name"] = json!("PreToolUse");
+        cache.record(&mut db, &root, &root, &event, &excluded, limits)?;
+        assert_eq!(cache.bodies[&hash].as_ptr(), cached);
+        event["hook_event_name"] = json!("PostToolUse");
+        assert!(!cache.record(&mut db, &root, &root, &event, &excluded, limits)?);
+
+        let modified = fs::metadata(&file)?.modified()?;
+        fs::write(&file, "alt")?;
+        fs::File::options()
+            .write(true)
+            .open(&file)?
+            .set_modified(modified)?;
+        event["turn_id"] = json!("t2");
+        event["tool_use_id"] = json!("3");
+        event["hook_event_name"] = json!("PreToolUse");
+        cache.record(&mut db, &root, &root, &event, &excluded, limits)?;
+        fs::write(&file, "end")?;
+        event["hook_event_name"] = json!("PostToolUse");
+        cache.record(&mut db, &root, &root, &event, &excluded, limits)?;
+        let turns = history::list(&db)?;
+        assert_eq!(history::text(&db, &turns[0].files["a.txt"].before)?, "alt");
+        for (_, at) in &mut cache.recent {
+            *at -= Duration::from_secs(301);
+        }
+        cache.expire(&db)?;
+        assert_eq!(cache.bytes, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn move_includes_both_paths() {
+        let event = json!({"tool_name":"apply_patch","tool_input":{"command":
+            "*** Begin Patch\n*** Update File: old.txt\n*** Move to: nested/new.txt\n*** End Patch"
+        }});
+        let root = Path::new(r"D:\demo");
+        let paths = targets(&event, root, root).unwrap();
+        assert_eq!(
+            paths,
+            BTreeSet::from(["old.txt".into(), r"nested\new.txt".into()])
+        );
     }
 }

@@ -1,3 +1,11 @@
+mod settings;
+mod status;
+mod tree;
+
+use crate::retention::{self, Limits, Scope};
+use settings::{Confirmation, Settings};
+use status::{Probe, Status};
+
 use crate::{config, history, workspace};
 use anyhow::{ensure, Context, Result};
 use chrono::{DateTime, Local};
@@ -73,6 +81,8 @@ struct Project {
     dir: PathBuf,
     db: Connection,
     _watch: RecommendedWatcher,
+    _receiver: crate::pipe::Receiver,
+    _window: std::fs::File,
 }
 
 impl Project {
@@ -80,21 +90,36 @@ impl Project {
         let root = Path::new(path).canonicalize()?;
         let dir = workspace(&root)?;
         let db = history::open(&dir)?;
+        let window = crate::hold_project(&dir)?;
+        let receiver = crate::pipe::Receiver::start(&root, &dir)?;
         // 只监听本插件的更新信号，空闲时不轮询项目和数据库。
+        let shared = crate::data_dir()?.join("updated");
         let mut watch =
             notify::recommended_watcher(move |result: notify::Result<notify::Event>| {
                 if let Ok(event) = result {
-                    if event.paths.iter().any(|path| path.ends_with("updated")) {
+                    if event.paths.iter().any(|path| {
+                        if path == &shared {
+                            // Windows 可能在创建或截断文件时就发出通知，等写入进程号再刷新其他窗口。
+                            return std::fs::read_to_string(path)
+                                .ok()
+                                .and_then(|pid| pid.parse::<u32>().ok())
+                                .is_some_and(|pid| pid != std::process::id());
+                        }
+                        path.ends_with("updated")
+                    }) {
                         let _ = tx.send(json!({"method":"refresh"}));
                     }
                 }
             })?;
         watch.watch(&dir, RecursiveMode::NonRecursive)?;
+        watch.watch(&crate::data_dir()?, RecursiveMode::NonRecursive)?;
         Ok(Self {
             root,
             dir,
             db,
             _watch: watch,
+            _receiver: receiver,
+            _window: window,
         })
     }
 }
@@ -105,139 +130,173 @@ struct View {
     page: Option<Value>,
     turns: Vec<history::Turn>,
     query: String,
-    expanded: String,
-    page_no: usize,
-    file_page: usize,
-    pinned: bool,
-    confirmation: String,
+    tree: tree::Tree,
+    probe: Probe,
+    show_guide: bool,
+    // 设置的展开状态与恢复确认分开，刷新记录时保留用户的选择。
+    settings: Option<Settings>,
+    clearing: bool,
     request: u64,
 }
 
+fn notify_windows() -> Result<()> {
+    std::fs::write(
+        crate::data_dir()?.join("updated"),
+        std::process::id().to_string(),
+    )?;
+    Ok(())
+}
+
 impl View {
-    fn render(&mut self) -> Result<()> {
+    fn render(&mut self, tx: &Sender<Value>) -> Result<()> {
         let Some(page) = &self.page else {
             return Ok(());
         };
         let mut nodes = vec![];
         if let Some(p) = &self.project {
-            self.turns = history::list(&p.db)?;
-            let active = p.dir.join("enabled").is_file() && config::configured().unwrap_or(false);
-            let count = self.turns.len();
-            let label = if active { "已开启" } else { "未配置" };
-            send(
-                "winc/setStatus",
-                json!({"id":"timeline","text":format!("Codex · {count}"),"tooltip":format!("编辑时间线 · {label}")}),
-                None,
-            )?;
-            nodes.push(muted(&format!(
-                "{}  ·  {count} 条记录",
-                p.root.file_name().unwrap_or_default().to_string_lossy()
-            )));
-            nodes.push(row(vec![
-                button("reload", "刷新"),
-                button("filter", if self.pinned { "全部" } else { "仅置顶" }),
-                button("settings", "设置"),
-            ]));
-            if !active || self.confirmation == "settings" {
-                nodes.push(muted("仅记录本项目。提示词和文本快照保存在本机。配置后重启 Codex，在 /hooks 信任三项命令。"));
-                nodes.push(button(
-                    "install",
-                    if active {
-                        "重新配置 Hook"
+            // 设置页只需要数量，编辑数字时无需反复加载所有提示词和文件路径。
+            let count = if self.settings.is_some() {
+                self.turns.clear();
+                history::count(&p.db)?
+            } else {
+                self.turns = history::list(&p.db)?;
+                self.turns.len()
+            };
+            let global = config::global_dir()?.join("enabled").is_file();
+            let local = p.dir.join("enabled").is_file();
+            let excluded = config::exclusions()?;
+            let blocked = config::blocked(&p.root, &excluded);
+            let enabled = (global || local) && !blocked;
+            let configured = config::configured();
+            let installed = matches!(configured, Ok(true));
+            let active = enabled && installed;
+            if !active {
+                self.probe = Probe::default();
+            }
+            let status = if blocked {
+                Status::Excluded
+            } else if configured.is_err() || (enabled && !installed) {
+                Status::Invalid
+            } else if !enabled {
+                Status::Off
+            } else {
+                self.probe.check(&p.root, tx)
+            };
+            let label = status.label();
+            let info = status::notice(status, active, self.show_guide);
+            if let Some(panel) = &self.settings {
+                let mut controls = vec![json!({
+                    "type":"checkbox","id":"global","label":"自动采集所有项目",
+                    "value":global,
+                    "tooltip":if global {"关闭全局采集，保留单独开启的项目"} else {"一键配置所有项目"}
+                })];
+                if blocked {
+                    if excluded.contains(&crate::project_id(&p.root)) {
+                        controls.push(button("include", "取消排除本项目"));
                     } else {
-                        "为本项目配置 Hook"
-                    },
-                ));
-                if p.dir.join("enabled").exists() {
-                    nodes.push(button("disable", "停用本项目采集"));
-                }
-                if active {
-                    nodes.push(button("cancel", "收起设置"));
-                }
-            }
-            nodes.push(json!({"type":"input","id":"query","placeholder":"搜索提示词或文件路径","value":self.query}));
-            let key = self.query.to_lowercase();
-            let filtered: Vec<_> = self
-                .turns
-                .iter()
-                .filter(|t| {
-                    (!self.pinned || t.pinned)
-                        && (key.is_empty()
-                            || t.prompt.to_lowercase().contains(&key)
-                            || t.files.keys().any(|n| n.to_lowercase().contains(&key)))
-                })
-                .collect();
-            if filtered.is_empty() {
-                nodes.push(muted(if count == 0 {
-                    "暂无记录。用 Codex 编辑项目文件后，回合会显示在这里。"
+                        controls.push(muted("父项目已排除，请在父项目中取消排除。"));
+                    }
                 } else {
-                    "没有匹配的记录"
-                }));
-            }
-            self.page_no = self.page_no.min(filtered.len().saturating_sub(1) / 12);
-            for t in filtered.iter().skip(self.page_no * 12).take(12) {
-                let date = DateTime::from_timestamp_millis(t.time)
-                    .context("时间无效")?
-                    .with_timezone(&Local);
-                let prefix = if t.pinned { "置顶 · " } else { "" };
-                let title = if t.prompt.is_empty() {
-                    "未捕获提示词"
-                } else {
-                    &t.prompt
-                };
-                let open = self.expanded == t.id;
-                let mut card = vec![
-                    muted(&format!(
-                        "{prefix}{}  ·  {} 个文件",
-                        date.format("%m-%d %H:%M"),
-                        t.files.len()
-                    )),
-                    json!({"type":"link","id":format!("open:{}",t.id),"text":brief(title,if open {500}else{65})}),
-                ];
-                if open {
-                    card.push(row(vec![
-                        button("pin", if t.pinned { "取消置顶" } else { "置顶" }),
-                        button("restore", "恢复本回合"),
+                    let mut local_actions = vec![];
+                    if local {
+                        local_actions.push(button(
+                            "disable",
+                            if global {
+                                "取消单独开启"
+                            } else {
+                                "停用本项目采集"
+                            },
+                        ));
+                    }
+                    local_actions.push(button("exclude", "排除本项目"));
+                    controls.push(row(local_actions));
+                }
+                if panel.confirm == Some(Confirmation::RemoveHooks) {
+                    controls.push(json!({
+                        "type":"text", "tone":"warning",
+                        "text":"移除本插件的 Hook 并停止所有项目采集？保留历史快照、排除设置和其他插件的 Hook。"
+                    }));
+                    controls.push(row(vec![
+                        button("cancel-remove", "取消"),
+                        button("confirm-remove", "确认移除"),
                     ]));
-                    if self.confirmation == "restore" {
-                        confirm(&mut card);
-                    }
-                    for (i, (name, c)) in t
-                        .files
-                        .iter()
-                        .enumerate()
-                        .skip(self.file_page * 15)
-                        .take(15)
-                    {
-                        let kind = if c.before.is_none() {
-                            "新增"
-                        } else if c.after.is_none() {
-                            "删除"
+                } else {
+                    let mut actions = vec![];
+                    // 配置按钮沿用已选的采集范围，不自动扩大到所有项目。
+                    if global || !blocked {
+                        let id = if global { "repair" } else { "install" };
+                        let text = if installed && (global || local) {
+                            "重新配置 Hook"
                         } else {
-                            "修改"
+                            "一键配置 Hook"
                         };
-                        card.push(json!({"type":"link","id":format!("diff:{i}"),"text":format!("{kind}  {name}")}));
-                        let id = format!("restore:{i}");
-                        if self.confirmation == id {
-                            confirm(&mut card);
-                        } else {
-                            card.push(button(&id, "恢复此文件"));
+                        actions.push(button(id, text));
+                    }
+                    actions.push(button("remove-hooks", "移除 Hook"));
+                    controls.push(row(actions));
+                }
+                nodes = panel.render(p, info, count, controls, self.clearing);
+            } else {
+                let toolbar = row(vec![
+                    // 横排里的输入框默认只有 200 像素。外层容器让它填满两个图标左侧的空间。
+                    json!({
+                        "type":"box", "children":[{
+                            "type":"input", "id":"query", "value":self.query,
+                            "placeholder":"搜索提示词或路径"
+                        }]
+                    }),
+                    json!({
+                        "type":"button","id":"reload","icon":"winc:refresh","compact":true,
+                        "subtle":true, "text":"刷新","tooltip":format!("刷新时间线并重新检测 Hook · {count} 条记录")
+                    }),
+                    json!({
+                        "type":"button","id":"settings","icon":"winc:settings","compact":true,
+                        "subtle":true, "text":"设置","tooltip":format!("设置 · {label}")
+                    }),
+                ]);
+                nodes.push(json!({"type":"box", "gap":4, "children":[toolbar, info]}));
+                if !blocked && global && !installed {
+                    nodes.push(button("repair", "修复全局 Hook"));
+                } else if !blocked && !active {
+                    nodes.push(muted("仅记录本项目，提示词和文件快照保存在本机。"));
+                    nodes.push(button("install", "为本项目配置 Hook"));
+                }
+                let key = self.query.trim().to_lowercase();
+                let filtered: Vec<_> = self
+                    .turns
+                    .iter()
+                    .filter(|t| {
+                        key.is_empty()
+                            || t.prompt.to_lowercase().contains(&key)
+                            || t.files.keys().any(|n| n.to_lowercase().contains(&key))
+                    })
+                    .collect();
+                if filtered.is_empty() {
+                    self.tree = tree::Tree::default();
+                    nodes.push(muted(if count == 0 {
+                        "暂无记录"
+                    } else {
+                        "没有匹配的记录"
+                    }));
+                } else {
+                    let last = (filtered.len() - 1) / tree::PAGE_SIZE;
+                    self.tree.page = self.tree.page.min(last);
+                    let start = self.tree.page * tree::PAGE_SIZE;
+                    let end = (start + tree::PAGE_SIZE).min(filtered.len());
+                    nodes.push(self.tree.render(&p.db, &filtered[start..end])?);
+
+                    if last > 0 {
+                        let mut nav = vec![];
+                        if self.tree.page > 0 {
+                            nav.push(button("prev", "上一页"));
                         }
-                    }
-                    if self.file_page > 0 {
-                        card.push(button("earlier", "上一组文件"));
-                    }
-                    if t.files.len() > (self.file_page + 1) * 15 {
-                        card.push(button("later", "下一组文件"));
+                        nav.push(muted(&format!("{} / {}", self.tree.page + 1, last + 1)));
+                        if self.tree.page < last {
+                            nav.push(button("next", "下一页"));
+                        }
+                        nodes.push(row(nav));
                     }
                 }
-                nodes.push(json!({"type":"box","style":"card","selected":open,"children":card}));
-            }
-            if self.page_no > 0 {
-                nodes.push(button("prev", "上一页"));
-            }
-            if filtered.len() > (self.page_no + 1) * 12 {
-                nodes.push(button("next", "下一页"));
             }
         } else {
             nodes.push(muted("请先在 Winc 中打开本机项目文件夹。"));
@@ -249,85 +308,172 @@ impl View {
         )
     }
 
-    fn click(&mut self, id: &str) -> Result<()> {
+    fn click(&mut self, id: &str, item: &str, tx: Sender<Value>) -> Result<()> {
         let Some(p) = &mut self.project else {
             return Ok(());
         };
-        let pending = std::mem::take(&mut self.confirmation);
+        let pending = self.tree.confirming.take();
+        let confirmation = self
+            .settings
+            .as_mut()
+            .and_then(|panel| panel.confirm.take());
         match id {
-            "settings" => self.confirmation = "settings".into(),
-            "install" | "disable" => {
-                config::configure(&p.dir, id == "install")?;
-                let notice = if id == "install" {
+            "agents-guide" => self.show_guide = !self.show_guide,
+            "check-hooks" | "reload" => self.probe.retry(),
+            "settings" => {
+                self.settings = if self.settings.is_some() {
+                    None
+                } else {
+                    Some(Settings::open()?)
+                };
+            }
+            "save-limits" => {
+                if let Some(panel) = &mut self.settings {
+                    panel.save()?;
+                    notify_windows()?;
+                }
+            }
+            "remove-hooks" => {
+                if let Some(panel) = &mut self.settings {
+                    panel.confirm = Some(Confirmation::RemoveHooks);
+                }
+            }
+            "confirm-remove" if confirmation == Some(Confirmation::RemoveHooks) => {
+                config::uninstall()?;
+                notify_windows()?;
+                send(
+                    "winc/notify",
+                    json!({"message":"已移除本插件的 Hook，所有项目已停止采集。请重启 Codex 让旧会话卸载命令。"}),
+                    None,
+                )?;
+            }
+            "clear-current" | "clear-all" if !self.clearing => {
+                if let Some(panel) = &mut self.settings {
+                    panel.confirm = Some(Confirmation::Clear(if id == "clear-all" {
+                        Scope::All
+                    } else {
+                        Scope::Current
+                    }));
+                }
+            }
+            "confirm-current" | "confirm-all" if !self.clearing => {
+                let scope = if id == "confirm-all" {
+                    Scope::All
+                } else {
+                    Scope::Current
+                };
+                if confirmation == Some(Confirmation::Clear(scope)) {
+                    let base = crate::data_dir()?;
+                    let current = p.dir.clone();
+                    self.clearing = true;
+                    self.tree = tree::Tree::default();
+                    let tx = tx.clone();
+                    // 回收多个 SQLite 库的空间可能需要几秒。工作线程只持有确认时的项目目录。
+                    std::thread::spawn(move || {
+                        let message = retention::clear(&base, &current, scope)
+                            .unwrap_or_else(|e| format!("清理未完成 · {e:#}"));
+                        let _ = tx.send(json!({"method":"cleared","message":message}));
+                    });
+                }
+            }
+            "include" | "exclude" => {
+                config::set_excluded(&p.root, id == "exclude")?;
+                notify_windows()?;
+            }
+            "install" | "disable" | "global" | "repair" => {
+                let global = config::global_dir()?;
+                let all = matches!(id, "global" | "repair");
+                let install = match id {
+                    "global" => !global.join("enabled").is_file(),
+                    "disable" => false,
+                    _ => true,
+                };
+                config::configure(if all { &global } else { &p.dir }, install)?;
+                self.probe = Probe::default();
+                notify_windows()?;
+                let notice = if install {
                     "重启 Codex 后通过 /hooks 检查并信任三个 Hook"
+                } else if !all && global.join("enabled").is_file() {
+                    "已取消单独开启，当前仍按全局设置采集"
+                } else if all {
+                    "已关闭全局采集，保留单独开启的项目"
                 } else {
                     "已停用本项目采集，历史记录已保留"
                 };
                 send("winc/notify", json!({"message":notice}), None)?;
             }
-            "next" => self.page_no += 1,
-            "prev" => self.page_no = self.page_no.saturating_sub(1),
-            "later" => self.file_page += 1,
-            "earlier" => self.file_page = self.file_page.saturating_sub(1),
-            "filter" => {
-                self.pinned = !self.pinned;
-                self.page_no = 0;
+            "next" => self.tree.page += 1,
+            "prev" => self.tree.page = self.tree.page.saturating_sub(1),
+            _ if id.starts_with("later:") || id.starts_with("earlier:") => {
+                self.tree.switch_files(id);
             }
-            "cancel" | "reload" => {}
-            _ if id.starts_with("open:") => {
-                let key = &id[5..];
-                self.expanded = if self.expanded == key {
-                    String::new()
-                } else {
-                    key.to_owned()
+            _ if id.starts_with("row:") || id.starts_with("diff:") => {
+                // 原生树发 item，行尾的增删行数直接带文件标识。两条入口共用同一份只读快照。
+                let key = id.strip_prefix("diff:").unwrap_or(item);
+                let Some(tree::Target {
+                    turn: turn_id,
+                    file: Some(path),
+                }) = self.tree.target(key)
+                else {
+                    return Ok(());
                 };
-                self.file_page = 0;
-            }
-            _ => {
                 let turn = self
                     .turns
                     .iter()
-                    .find(|t| t.id == self.expanded)
+                    .find(|t| t.id == *turn_id)
                     .context("请重新选择记录")?;
-                if id == "pin" {
-                    p.db.execute("UPDATE turns SET pinned=1-pinned WHERE id=?", [&turn.id])?;
-                } else if id.starts_with("diff:") {
-                    let (name, change) = turn
-                        .files
+                let change = &turn.files[path];
+                let left = history::text(&p.db, &change.before)?;
+                let right = history::text(&p.db, &change.after)?;
+                let stamp = DateTime::from_timestamp_millis(turn.time)
+                    .context("时间无效")?
+                    .with_timezone(&Local);
+                let name = tree::diff_name(path);
+                self.request += 1;
+                send(
+                    "winc/showDiff",
+                    json!({
+                        "id":key, "title":format!("{} · {name}",stamp.format("%m-%d %H:%M:%S")),
+                        "left":{"title":format!("修改前 / {name}"),"text":left},
+                        "right":{"title":format!("修改后 / {name}"),"text":right}
+                    }),
+                    Some(self.request),
+                )?;
+                if self.tree.selected == key && pending.is_none() {
+                    return Ok(());
+                }
+                self.tree.selected = key.to_owned();
+            }
+            _ if id.starts_with("restore:") => {
+                let key = &id["restore:".len()..];
+                if self.tree.target(key).is_some() {
+                    self.tree.selected = key.to_owned();
+                    self.tree.confirming = Some(key.to_owned());
+                }
+            }
+            _ if id.starts_with("yes:") => {
+                // 确认按钮绑定到原行，过期点击不能用于刚选中的另一份文件或整个回合。
+                let key = &id["yes:".len()..];
+                if pending.as_deref() == Some(key) {
+                    let target = self.tree.target(key).context("请重新选择记录")?;
+                    let turn = self
+                        .turns
                         .iter()
-                        .nth(id[5..].parse()?)
-                        .context("文件不存在")?;
-                    let left = history::text(&p.db, &change.before)?;
-                    let right = history::text(&p.db, &change.after)?;
-                    self.request += 1;
-                    let stamp = DateTime::from_timestamp_millis(turn.time)
-                        .context("时间无效")?.with_timezone(&Local);
-                    return send(
-                        "winc/showDiff",
-                        json!({"title":format!("{} · {}",name,stamp.format("%m-%d %H:%M:%S")),
-                        "left":{"title":"修改前","text":left},"right":{"title":"修改后","text":right}}),
-                        Some(self.request),
-                    );
-                } else if id == "restore" || id.starts_with("restore:") {
-                    self.confirmation = id.to_owned();
-                } else if id == "yes" && pending.starts_with("restore") {
-                    let file = if let Some(index) = pending.strip_prefix("restore:") {
-                        Some(
-                            turn.files
-                                .keys()
-                                .nth(index.parse()?)
-                                .context("记录已变化")?
-                                .as_str(),
-                        )
-                    } else {
-                        None
-                    };
-                    let message = history::restore(&mut p.db, &p.root, turn, file)?;
+                        .find(|t| t.id == target.turn)
+                        .context("请重新选择记录")?;
+                    let message = history::restore(
+                        &mut p.db,
+                        &p.root,
+                        turn,
+                        target.file.as_deref(),
+                        Limits::load(&crate::data_dir()?)?,
+                    )?;
                     send("winc/notify", json!({"message":message}), None)?;
                 }
             }
+            _ => {}
         }
-        self.render()
+        self.render(&tx)
     }
 
     fn handle(&mut self, msg: Value, tx: Sender<Value>) -> Result<()> {
@@ -340,16 +486,52 @@ impl View {
                 let page = self.page.take();
                 *self = Self {
                     page,
+                    clearing: self.clearing,
                     ..Self::default()
                 };
                 if let Some(path) = args["workspace"]["path"].as_str() {
-                    self.project = Some(Project::open(path, tx)?);
+                    self.project = Some(Project::open(path, tx.clone())?);
+                }
+                // 只在插件启动时迁移已注册的命令，不在每次刷新或 Codex 调用时改写配置。
+                if msg["method"] == "winc/initialize" && config::migrate()? {
+                    send(
+                        "winc/notify",
+                        json!({"message":"已更新 Hook，仅记录 apply_patch 修改。请重启 Codex，在 /hooks 中核对并信任命令。"}),
+                        None,
+                    )?;
                 }
             }
-            "winc/pageOpened" => self.page = Some(args.clone()),
+            "winc/pageOpened" => {
+                self.page = Some(args.clone());
+                self.probe.retry();
+            }
             "winc/pageClosed" => {
                 self.page = None;
-                self.confirmation.clear();
+                self.turns.clear();
+                self.tree.selected.clear();
+                self.settings = None;
+                self.show_guide = false;
+                self.tree.confirming = None;
+            }
+            "winc/input" | "winc/submit"
+                if matches!(args["id"].as_str(), Some("days" | "turns")) =>
+            {
+                if let Some(panel) = &mut self.settings {
+                    let field = args["id"].as_str().unwrap();
+                    let value = args["value"].as_str().context("缺少输入内容")?;
+                    panel.edit(field, value);
+                    if msg["method"] == "winc/submit" {
+                        return self.click("save-limits", "", tx);
+                    }
+                }
+            }
+            "winc/change" if args["id"] == "global" && args["property"] == "value" => {
+                let enabled = args["value"].as_bool().context("缺少采集开关状态")?;
+                if self.settings.is_some()
+                    && enabled != config::global_dir()?.join("enabled").is_file()
+                {
+                    return self.click("global", "", tx);
+                }
             }
             "winc/input" | "winc/submit" if args["id"] == "query" => {
                 self.query = args["value"]
@@ -357,27 +539,50 @@ impl View {
                     .or_else(|| args["text"].as_str())
                     .unwrap_or_default()
                     .into();
-                self.page_no = 0;
-                self.confirmation.clear();
+                self.tree = tree::Tree::default();
             }
-            "winc/click" => return self.click(args["id"].as_str().unwrap_or_default()),
-            "refresh" | "winc/statusClicked" => {
-                self.confirmation.clear();
+            "winc/change"
+                if self.settings.is_none()
+                    && args["id"].as_str().is_some_and(|id| id.starts_with("row:")) =>
+            {
+                match args["property"].as_str() {
+                    Some("expanded") => {
+                        let key = args["item"].as_str().context("缺少折叠项")?;
+                        let open = args["value"].as_bool().context("缺少展开状态")?;
+                        self.tree.expanded.insert(key.to_owned(), open);
+                    }
+                    Some("selected") => {
+                        self.tree.selected = args["value"].as_str().unwrap_or_default().into();
+                    }
+                    _ => return Ok(()),
+                }
+                self.tree.confirming = None;
+            }
+            "winc/click" => {
+                return self.click(
+                    args["id"].as_str().unwrap_or_default(),
+                    args["item"].as_str().unwrap_or_default(),
+                    tx,
+                )
+            }
+            "cleared" => {
+                self.clearing = false;
+                self.tree = tree::Tree::default();
+                self.turns.clear();
+                send("winc/notify", json!({"message":msg["message"]}), None)?;
+                notify_windows()?;
+            }
+            "hook-status-ready" => {}
+            "refresh" => {
+                self.tree.confirming = None;
+                if let Some(panel) = &mut self.settings {
+                    panel.refresh()?;
+                }
             }
             _ => return Ok(()),
         }
-        self.render()
+        self.render(&tx)
     }
-}
-
-fn confirm(card: &mut Vec<Value>) {
-    card.push(muted(
-        "确认恢复到修改前？新增文件将删除。请先保存编辑器里的修改，磁盘内容已变化的文件会跳过。",
-    ));
-    card.push(row(vec![
-        button("yes", "确认恢复"),
-        button("cancel", "取消"),
-    ]));
 }
 
 pub fn run() -> Result<()> {

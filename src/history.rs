@@ -6,6 +6,7 @@ use std::{collections::BTreeMap, fs, io::Write, path::Path, time::Duration};
 use tempfile::NamedTempFile;
 
 use crate::capture::{digest, read_text, safe_path, LIMIT};
+use crate::retention::Limits;
 
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
 pub struct Change {
@@ -19,17 +20,20 @@ pub struct Turn {
     pub id: String,
     pub time: i64,
     pub prompt: String,
-    pub pinned: bool,
     pub files: Changes,
 }
 
 pub fn open(dir: &Path) -> Result<Connection> {
     fs::create_dir_all(dir)?;
-    let db = Connection::open(dir.join("history.sqlite"))?;
+    let mut db = Connection::open(dir.join("history.sqlite"))?;
     db.busy_timeout(Duration::from_secs(3))?;
     db.execute_batch(
         "
         PRAGMA journal_mode = WAL;
+        PRAGMA wal_autocheckpoint = 128;
+        PRAGMA journal_size_limit = 524288;
+        CREATE TABLE IF NOT EXISTS capture_state (id INTEGER PRIMARY KEY, epoch INTEGER NOT NULL);
+        INSERT OR IGNORE INTO capture_state VALUES(1, 0);
         CREATE TABLE IF NOT EXISTS turns (
             id TEXT PRIMARY KEY, time INTEGER NOT NULL, prompt TEXT NOT NULL DEFAULT '',
             pinned INTEGER NOT NULL DEFAULT 0, files TEXT NOT NULL DEFAULT '{}'
@@ -39,20 +43,36 @@ pub fn open(dir: &Path) -> Result<Connection> {
         CREATE TABLE IF NOT EXISTS done (id TEXT PRIMARY KEY, time INTEGER);
     ",
     )?;
+    // 旧版将整个工作区的临时正文写入 pending。升级只释放不再被正式历史引用的数据。
+    if db.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))? == 0 {
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        tx.execute("DELETE FROM pending", [])?;
+        let removed = prune_blobs(&tx)?;
+        tx.pragma_update(None, "user_version", 1)?;
+        tx.commit()?;
+        if removed > 0 {
+            // 占用中的库可以稍后再回收空间，不影响已有历史的读取。
+            let _ = db.execute_batch("VACUUM");
+        }
+        // 原版本可能遗留数 MiB 写入日志。只在迁移时尝试截断，普通采集依靠 SQLite 自动回收。
+        let _ = db.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)");
+    }
     Ok(db)
 }
 
-pub fn snapshot(db: &Connection, hash: &str, body: &[u8]) -> Result<()> {
-    if !db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM blobs WHERE hash=?)",
-        [hash],
-        |r| r.get::<_, bool>(0),
-    )? {
-        db.execute(
-            "INSERT OR IGNORE INTO blobs VALUES(?,?)",
-            params![hash, zstd::bulk::compress(body, 1)?],
-        )?;
-    }
+pub fn epoch(db: &Connection) -> Result<i64> {
+    Ok(
+        db.query_row("SELECT epoch FROM capture_state WHERE id=1", [], |row| {
+            row.get(0)
+        })?,
+    )
+}
+
+pub fn snapshot(db: &Connection, hash: &str, compressed: &[u8]) -> Result<()> {
+    db.execute(
+        "INSERT OR IGNORE INTO blobs VALUES(?,?)",
+        params![hash, compressed],
+    )?;
     Ok(())
 }
 
@@ -68,8 +88,18 @@ pub fn text(db: &Connection, key: &Option<String>) -> Result<String> {
     Ok(String::from_utf8(plain)?)
 }
 
+pub fn count(db: &Connection) -> Result<usize> {
+    Ok(
+        db.query_row("SELECT count(*) FROM turns WHERE files!='{}'", [], |row| {
+            row.get(0)
+        })?,
+    )
+}
+
 pub fn list(db: &Connection) -> Result<Vec<Turn>> {
-    let mut stmt = db.prepare("SELECT id,time,prompt,pinned,files FROM turns WHERE files!='{}' ORDER BY pinned DESC,time DESC,rowid DESC")?;
+    let mut stmt = db.prepare(
+        "SELECT id,time,prompt,files FROM turns WHERE files!='{}' ORDER BY time DESC,rowid DESC",
+    )?;
     let mut rows = stmt.query([])?;
     let mut result = vec![];
     while let Some(row) = rows.next()? {
@@ -77,8 +107,7 @@ pub fn list(db: &Connection) -> Result<Vec<Turn>> {
             id: row.get(0)?,
             time: row.get(1)?,
             prompt: row.get(2)?,
-            pinned: row.get(3)?,
-            files: serde_json::from_str(row.get_ref(4)?.as_str()?)?,
+            files: serde_json::from_str(row.get_ref(3)?.as_str()?)?,
         });
     }
     Ok(result)
@@ -107,21 +136,36 @@ pub fn save(db: &Connection, id: &str, changes: Changes) -> Result<()> {
     Ok(())
 }
 
-// 未结束的工具调用也持有快照，清理时必须保留。
-pub fn cleanup(db: &Connection) -> Result<()> {
-    db.execute_batch("
+// pinned 只用于兼容旧库，避免升级后清理掉用户曾要求长期保留的记录。
+
+pub fn cleanup(db: &Connection, limits: Limits) -> Result<()> {
+    db.execute_batch(
+        "
         DELETE FROM done WHERE time < unixepoch()-86400;
-        DELETE FROM pending WHERE time < unixepoch()-86400;
-        DELETE FROM turns WHERE pinned=0 AND time < (unixepoch()-2592000)*1000;
-        DELETE FROM turns WHERE id IN (
-            SELECT id FROM turns WHERE pinned=0 AND files!='{}' ORDER BY time DESC LIMIT -1 OFFSET 500
-        );
-        DELETE FROM blobs WHERE hash NOT IN (
-            SELECT j.value FROM pending p, json_each(p.files,'$[0]') j WHERE j.type='text'
-            UNION SELECT j.value FROM turns t,json_tree(t.files) j WHERE j.type='text'
-        );
-    ")?;
+    ",
+    )?;
+    db.execute(
+        "DELETE FROM turns WHERE pinned=0 AND time < (unixepoch()-?1*86400)*1000",
+        [limits.days],
+    )?;
+    db.execute(
+        "DELETE FROM turns WHERE id IN (
+            SELECT id FROM turns WHERE pinned=0 AND files!='{}'
+            ORDER BY time DESC,rowid DESC LIMIT -1 OFFSET ?1
+        )",
+        [limits.turns],
+    )?;
+    prune_blobs(db)?;
     Ok(())
+}
+
+fn prune_blobs(db: &Connection) -> Result<usize> {
+    Ok(db.execute(
+        "DELETE FROM blobs WHERE hash NOT IN (
+            SELECT j.value FROM turns t,json_tree(t.files) j WHERE j.type='text'
+        )",
+        [],
+    )?)
 }
 
 pub fn restore(
@@ -129,6 +173,7 @@ pub fn restore(
     root: &Path,
     turn: &Turn,
     only: Option<&str>,
+    limits: Limits,
 ) -> Result<String> {
     let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let current: String = tx.query_row("SELECT files FROM turns WHERE id=?", [&turn.id], |r| {
@@ -197,6 +242,7 @@ pub fn restore(
             ],
         )?;
         save(&tx, &id, undo)?;
+        cleanup(&tx, limits)?;
     }
     tx.commit()?;
     Ok(format!(
@@ -204,4 +250,73 @@ pub fn restore(
         skipped.len(),
         skipped.first().cloned().unwrap_or_default()
     ))
+}
+
+#[test]
+fn legacy_records_keep_snapshots_without_changing_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(dir.path()).unwrap();
+    let hash = digest(b"before");
+    snapshot(&db, &hash, &zstd::bulk::compress(b"before", 1).unwrap()).unwrap();
+    let files = serde_json::json!({"app.js":{"before":hash,"after":null}}).to_string();
+    db.execute(
+        "INSERT INTO turns(id,time,pinned,files) VALUES
+            ('old',1,1,?1), ('new',unixepoch()*1000,0,?2), ('expired',2,0,?1)",
+        [
+            files,
+            serde_json::json!({"app.js":{"before":null,"after":"new"}}).to_string(),
+        ],
+    )
+    .unwrap();
+
+    cleanup(&db, Limits::default()).unwrap();
+    let turns = list(&db).unwrap();
+    assert_eq!(turns.len(), 2);
+    assert_eq!(turns[0].id, "new");
+    assert_eq!(turns[1].id, "old");
+    assert_eq!(
+        text(&db, &turns[1].files["app.js"].before).unwrap(),
+        "before"
+    );
+}
+
+#[test]
+fn migration_keeps_history_and_releases_legacy_staging() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let db = open(dir.path())?;
+    let hash = digest(b"kept");
+    snapshot(&db, &hash, &zstd::bulk::compress(b"kept", 1)?)?;
+    let files = serde_json::json!({"app.js":{"before":hash,"after":null}}).to_string();
+    db.execute(
+        "INSERT INTO turns(id,time,files) VALUES('keep',1,?)",
+        [files],
+    )?;
+    db.execute_batch(
+        "
+        INSERT INTO blobs(hash,body) VALUES('temporary',zeroblob(1048576));
+        INSERT INTO pending VALUES('tool',unixepoch(),'[{\"temp\":\"temporary\"}]');
+        PRAGMA user_version=0;
+    ",
+    )?;
+    drop(db);
+    let size = || {
+        fs::metadata(dir.path().join("history.sqlite"))
+            .unwrap()
+            .len()
+    };
+    let before = size();
+    let db = open(dir.path())?;
+    let turns = list(&db)?;
+    assert_eq!(turns.len(), 1);
+    assert_eq!(text(&db, &turns[0].files["app.js"].before)?, "kept");
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM pending", [], |r| r.get::<_, u32>(0))?,
+        0
+    );
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM blobs", [], |r| r.get::<_, u32>(0))?,
+        1
+    );
+    assert!(size() < before);
+    Ok(())
 }

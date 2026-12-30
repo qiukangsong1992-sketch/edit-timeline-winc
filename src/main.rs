@@ -1,11 +1,15 @@
 mod capture;
 mod config;
 mod history;
+mod pipe;
+mod retention;
 mod ui;
 
 use anyhow::{ensure, Context, Result};
 use serde_json::Value;
+use std::fs::{File, OpenOptions};
 use std::io::{self, Read};
+use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 fn data_dir() -> Result<PathBuf> {
@@ -13,31 +17,79 @@ fn data_dir() -> Result<PathBuf> {
     Ok(PathBuf::from(home).join("AppData/Local/edit-timeline-winc"))
 }
 
+fn project_id(root: &Path) -> String {
+    blake3::hash(root.to_string_lossy().to_lowercase().as_bytes())
+        .to_hex()
+        .to_string()
+}
+
 fn workspace(root: &Path) -> Result<PathBuf> {
-    let id = blake3::hash(root.to_string_lossy().to_lowercase().as_bytes());
-    Ok(data_dir()?.join(id.to_hex().as_str()))
+    Ok(data_dir()?.join(project_id(root)))
+}
+
+// 每个 Winc 窗口持有一把共享锁。最后一个窗口退出或崩溃时，系统自动释放锁。
+fn hold_project(dir: &Path) -> Result<File> {
+    let path = dir.join("winc.lock");
+    if !path.try_exists()? {
+        match File::create_new(&path) {
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    // FILE_SHARE_READ 允许多个窗口同时持有只读句柄，但不允许写入句柄。
+    Ok(OpenOptions::new().read(true).share_mode(1).open(path)?)
+}
+
+fn project_open(dir: &Path) -> Result<bool> {
+    // 只申请写入句柄，不改动文件。并发 Hook 互不阻塞，只有窗口持锁才返回共享冲突。
+    match OpenOptions::new().write(true).open(dir.join("winc.lock")) {
+        Ok(_) => Ok(false),
+        Err(e) if e.raw_os_error() == Some(32) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e.into()),
+    }
+}
+
+#[test]
+fn last_window_releases_project() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let first = hold_project(dir.path())?;
+    let second = hold_project(dir.path())?;
+    drop(first);
+    assert!(project_open(dir.path())?);
+    drop(second);
+    assert!(!project_open(dir.path())?);
+    Ok(())
 }
 
 fn hook() -> Result<()> {
     let mut body = Vec::new();
     io::stdin()
-        .take(8 * 1024 * 1024 + 1)
+        .take(pipe::MAX_INPUT as u64 + 1)
         .read_to_end(&mut body)?;
-    ensure!(body.len() <= 8 * 1024 * 1024, "Hook 输入过大");
+    ensure!(body.len() <= pipe::MAX_INPUT, "Hook 输入过大");
     let event: Value = serde_json::from_slice(&body)?;
+    // 旧 Codex 会话可能还持有升级前的宽匹配配置，直接跳过无关事件。
+    if !capture::accepts(&event) {
+        return Ok(());
+    }
     let cwd = Path::new(event["cwd"].as_str().context("缺少 cwd")?).canonicalize()?;
 
-    // 只采集用户在侧栏明确开启的项目。子目录调用归入最近的项目。
+    // 先确认当前项目有活跃窗口，关闭 Winc 后不打开历史库，也不采集提示词或文件。
     for root in cwd.ancestors() {
         let dir = workspace(root)?;
-        if dir.join("enabled").is_file() {
-            let mut db = history::open(&dir)?;
-            capture::record(&mut db, root, &cwd, &event)?;
-            if event["hook_event_name"] == "PostToolUse" {
-                std::fs::write(dir.join("updated"), b"1")?;
-            }
-            break;
+        if !project_open(&dir)? {
+            continue;
         }
+        if !dir.join("enabled").is_file() && !config::global_dir()?.join("enabled").is_file() {
+            return Ok(());
+        }
+        let exclusions = config::exclusions()?;
+        if config::blocked(&cwd, &exclusions) {
+            return Ok(());
+        }
+        return pipe::forward(&dir, &body);
     }
     Ok(())
 }
@@ -46,7 +98,7 @@ fn main() -> Result<()> {
     if std::env::args().nth(1).as_deref() == Some("hook") {
         // 记录失败不能阻止 Codex 的编辑。标准输出留给 Hook 协议。
         if let Err(error) = hook() {
-            eprintln!("Edit Timeline: {error:#}");
+            eprintln!("edit-timeline-codex: {error:#}");
         }
         return Ok(());
     }
