@@ -6,9 +6,23 @@ $programs = @{
     'windows-x64' = 'target/release/edit-timeline-winc.exe'
     'windows-arm64' = 'target/aarch64-pc-windows-msvc/release/edit-timeline-winc.exe'
 }
+# 直接检查两个成品的 DLL 依赖，避免构建参数被覆盖后发布仍需 VC 运行库的版本。
+$vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+$dumpbin = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -find 'VC\Tools\MSVC\*\bin\Hostx64\x64\dumpbin.exe' |
+    Select-Object -First 1
+if (-not $dumpbin) { throw '未找到 MSVC dumpbin' }
+
 New-Item release -ItemType Directory -Force | Out-Null
 $manifest.main.binaries = [ordered]@{}
 foreach ($platform in ($programs.Keys | Sort-Object)) {
+    $imports = & $dumpbin /nologo /dependents $programs[$platform]
+    if ($LASTEXITCODE -ne 0 -or -not ($imports -match 'KERNEL32\.dll')) {
+        throw "无法检查 $platform 的 DLL 依赖"
+    }
+    if ($imports -match '(VCRUNTIME|MSVCP|CONCRT)\d+.*\.dll|api-ms-win-crt-|ucrtbase\.dll') {
+        throw "$platform 仍然依赖动态 VC 运行库"
+    }
+    Write-Output "$platform CRT check passed"
     $file = "timeline-$platform.zip"
     Compress-Archive -LiteralPath $programs[$platform] -DestinationPath "release/$file" -Force
     $manifest.main.binaries[$platform] = [ordered]@{

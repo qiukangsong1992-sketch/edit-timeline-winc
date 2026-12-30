@@ -10,6 +10,10 @@
 
 在 Winc 插件市场搜索 `edit-timeline-codex`，安装后点击左侧栏顶部的图层图标。也可以从 Release 下载 `edit-timeline-winc-版本.zip`，在设置的插件页面选择添加 ZIP。安装时 Winc 会联网下载并校验对应架构的程序，无需安装 Rust。
 
+## 本地数据
+
+把 `%USERPROFILE%\AppData\Local\edit-timeline-winc` 粘贴到 Windows 文件资源管理器的地址栏即可打开数据目录。每个项目的提示词和快照保存在 `<项目路径哈希>\history.sqlite` 中，未加密。要删除记录，请打开插件设置，在「清理快照」中选择「清空当前项目」或「清空所有项目」。
+
 ## 构建
 
 这是一个 Windows 原生代码插件。Rust 进程通过 JSON-RPC 与 Winc 通信，通过本机命名管道接收 Codex Hook 事件，只读取补丁指定的文件。

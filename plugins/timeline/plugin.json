@@ -5,7 +5,7 @@
   "id": "karson1992.edit-timeline",
   "name": "edit-timeline-codex",
   "description": "按 Codex 回合记录文件变化，查看差异、恢复文件或撤销恢复。",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "license": "MIT",
   "winc": ">=0.4.0",
   "categories": [

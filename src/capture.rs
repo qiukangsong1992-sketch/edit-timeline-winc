@@ -44,12 +44,19 @@ fn excluded(name: &str) -> bool {
             | "coverage"
             | ".npmrc"
             | ".netrc"
+            | "secrets.json"
+            | "credentials.json"
             | "id_rsa"
+            | "id_dsa"
+            | "id_ecdsa"
+            | "id_ecdsa_sk"
             | "id_ed25519"
+            | "id_ed25519_sk"
     ) || lower.starts_with(".env")
         || lower.ends_with(".pem")
         || lower.ends_with(".key")
         || lower.ends_with(".pfx")
+        || lower.ends_with(".p12")
 }
 
 fn link(meta: &fs::Metadata) -> bool {
@@ -121,6 +128,7 @@ fn targets(event: &Value, root: &Path, cwd: &Path) -> Option<BTreeSet<String>> {
         return None;
     }
     let mut names = BTreeSet::new();
+    let mut update = None;
     for line in command.lines() {
         if !line.starts_with("*** ")
             || matches!(
@@ -154,7 +162,17 @@ fn targets(event: &Value, root: &Path, cwd: &Path) -> Option<BTreeSet<String>> {
         {
             return None;
         }
-        names.insert(relative.to_str()?.replace('/', "\\"));
+        let name = relative.to_str()?.replace('/', "\\");
+        if line.starts_with("*** Move to: ") {
+            // 改名时两端可能含有相同的密钥，任一端被排除就跳过这次移动。
+            let source: String = update.take()?;
+            if source.split('\\').chain(name.split('\\')).any(excluded) {
+                names.remove(&source);
+                continue;
+            }
+        }
+        update = line.starts_with("*** Update File: ").then(|| name.clone());
+        names.insert(name);
     }
     if names.is_empty() {
         None
@@ -447,11 +465,71 @@ mod tests {
             "../outside",
             "C:\\outside",
             ".env.local",
+            "nested/Secrets.JSON",
+            "credentials.json",
+            "certs/client.P12",
+            "id_ecdsa",
+            "id_ecdsa_sk",
+            "id_dsa",
+            "id_ed25519_sk",
             "id_ed25519",
             "a.txt:ads",
         ] {
             assert!(safe_path(temp.path(), Path::new(name)).is_err());
         }
+    }
+
+    #[test]
+    fn mixed_patch_skips_sensitive_contents_before_cache_and_storage() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path().join("demo");
+        fs::create_dir(&root)?;
+        let mut db = history::open(&tmp.path().join("db"))?;
+        let mut collector = Collector::default();
+        let limits = crate::retention::Limits::default();
+        let exclusions = Exclusions::new();
+        let mut event = json!({
+            "hook_event_name":"PreToolUse", "session_id":"s", "turn_id":"t",
+            "tool_use_id":"mixed", "tool_name":"apply_patch",
+            "tool_input":{"command":concat!(
+                "*** Begin Patch\n*** Update File: Secrets.JSON\n",
+                "*** Add File: credentials.json\n*** Delete File: id_ecdsa\n",
+                "*** Add File: cert.p12\n*** Add File: secrets.example.json\n*** End Patch"
+            )}
+        });
+        fs::write(root.join("Secrets.JSON"), "before")?;
+        fs::write(root.join("id_ecdsa"), "private")?;
+        collector.record(&mut db, &root, &root, &event, &exclusions, limits)?;
+        assert!(collector.bodies.is_empty());
+
+        fs::write(root.join("Secrets.JSON"), "after")?;
+        fs::write(root.join("credentials.json"), "credentials")?;
+        fs::remove_file(root.join("id_ecdsa"))?;
+        fs::write(root.join("cert.p12"), "certificate")?;
+        fs::write(root.join("secrets.example.json"), "example")?;
+        event["hook_event_name"] = json!("PostToolUse");
+        assert!(collector.record(&mut db, &root, &root, &event, &exclusions, limits)?);
+        let turns = history::list(&db)?;
+        assert_eq!(turns[0].files.len(), 1);
+        assert!(turns[0].files.contains_key("secrets.example.json"));
+        let count: i64 = db.query_row("SELECT count(*) FROM blobs", [], |row| row.get(0))?;
+        assert_eq!(count, 1);
+        assert_eq!(collector.bodies.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn moves_with_a_sensitive_endpoint_skip_both_paths() {
+        let root = Path::new(r"D:\demo");
+        let event = json!({"tool_input":{"command":concat!(
+            "*** Begin Patch\n*** Update File: config/secrets.json\n*** Move to: new.json\n",
+            "*** Update File: old.json\n*** Move to: Credentials.JSON\n",
+            "*** Update File: keep.txt\n*** End Patch"
+        )}});
+        assert_eq!(
+            targets(&event, root, root).unwrap(),
+            BTreeSet::from(["keep.txt".into()])
+        );
     }
 
     #[test]
