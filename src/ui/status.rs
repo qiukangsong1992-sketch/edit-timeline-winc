@@ -96,6 +96,9 @@ pub(super) fn notice(status: Status, active: bool, show_guide: bool) -> Value {
     }
     if show_guide {
         children.push(super::muted(
+            "每次打开项目后，请先点一次时间线，再让 Codex 修改文件。切回文件列表后仍会记录。",
+        ));
+        children.push(super::muted(
             "手动保存或脚本写入不会单独记录。可复制以下规则到 AGENTS.md。",
         ));
         children.push(json!({
@@ -306,6 +309,13 @@ mod tests {
         let compact = notice(Status::Trusted, true, false).to_string();
         assert!(compact.contains("apply_patch") && compact.contains("AGENTS.md"));
         assert!(!compact.contains("agents-example"));
+        assert!(!compact.contains("每次打开项目"));
+        let guide = notice(Status::Trusted, true, true);
+        let reminder = guide["children"][1]["text"].as_str().unwrap();
+        assert!(reminder.contains("请先点一次时间线"));
+        assert!(reminder.contains("切回文件列表后仍会记录"));
+        let instructions = guide["children"][2]["text"].as_str().unwrap();
+        assert!(instructions.contains("AGENTS.md"));
         let expanded = notice(Status::Pending, true, true).to_string();
         assert!(expanded.contains("agents-example") && expanded.contains("/hooks"));
         assert!(expanded.contains("脚本写入"));
