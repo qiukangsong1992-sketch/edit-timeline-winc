@@ -142,8 +142,8 @@ impl Drop for Registration {
     }
 }
 
-pub async fn listen_terminal(root: PathBuf, dir: PathBuf) -> Result<()> {
-    listen(root, dir, Arc::new(AtomicBool::new(false)), None).await
+pub async fn listen_terminal(root: PathBuf, dir: PathBuf, stopped: Arc<AtomicBool>) -> Result<()> {
+    listen(root, dir, stopped, None).await
 }
 
 async fn listen(
@@ -178,7 +178,6 @@ async fn listen(
     let mut db = history::open(&dir)?;
     let mut collector = Collector::default();
     collector.stopped = stopped;
-    let mut sessions = crate::terminal::Sessions::new();
     let ep = Endpoint::new()?;
     let mut pipe = ServerOptions::new()
         .first_pipe_instance(true)
@@ -194,28 +193,20 @@ async fn listen(
         let _ = sender.send(Ok(()));
     }
 
+    // 独立采集器只保留到待处理补丁和提示词的最长缓存期限。闲置退出后由下次 Hook 唤起。
+    let mut last_event = tokio::time::Instant::now();
     loop {
         tokio::select! {
             connected = pipe.connect() => connected?,
-            done = sessions.finished(), if automatic => {
-                if done {
-                    return Ok(());
-                }
-                continue;
-            },
+            _ = tokio::time::sleep_until(last_event + Duration::from_secs(1800)), if automatic => return Ok(()),
             _ = sleep(Duration::from_secs(60)), if collector.has_cached_data() => {
                 collector.expire(&db)?;
                 continue;
             }
         }
         if let Ok(Ok(event)) = timeout(Duration::from_secs(2), receive(&mut pipe, &ep)).await {
-            let result = (|| {
-                // 界面打开后可继续接收桌面端事件。仅自动运行时只认已登记的终端会话。
-                if automatic && !crate::project_open(&dir)? && !sessions.accept(&event)? {
-                    return Ok(());
-                }
-                handle(&mut collector, &mut db, &root, &dir, &event)
-            })();
+            last_event = tokio::time::Instant::now();
+            let result = handle(&mut collector, &mut db, &root, &dir, &event);
             if let Err(e) = &result {
                 eprintln!("edit-timeline-codex · {e:#}");
             }

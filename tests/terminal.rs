@@ -1,4 +1,4 @@
-//! 在隔离目录中用测试程序模拟 Winc → Codex 的进程树。运行正式 Hook，不绕过进程检查。
+//! Winc 与模拟 Hook 分属两个进程分支。共享服务、桌面端不继承 Winc 的环境或父进程。
 use serde_json::json;
 use std::{
     env, fs,
@@ -12,6 +12,7 @@ use std::{
 fn send(home: &Path, session: &str, kind: &str, tool: &str) {
     let mut child = Command::new(env!("CARGO_BIN_EXE_edit-timeline-winc"))
         .arg("hook")
+        .env_remove("WINC_TERMINAL")
         .env("USERPROFILE", home)
         .env("CODEX_HOME", home.join(".codex"))
         .stdin(Stdio::piped())
@@ -49,58 +50,53 @@ fn send(home: &Path, session: &str, kind: &str, tool: &str) {
     );
 }
 
-fn fixture(home: &Path, program: &str, session: &str) -> Command {
-    let mut cmd = Command::new(home.join(program));
-    cmd.args(["--exact", "terminal_process", "--nocapture"])
-        .env("TIMELINE_TEST_SESSION", session)
-        .env("USERNAME", "timeline-test")
-        .env("WINC_TERMINAL", r"\\.\pipe\winc-timeline-test-app");
-    if session == "no-prompt" || session == "no-marker" {
-        cmd.env_remove("WINC_TERMINAL");
-    }
-    cmd
-}
-
+// 这个子进程只模拟一个正在运行的编辑器。它不会加载插件、打开侧栏或调用 Hook。
 #[test]
-fn terminal_process() {
-    let Ok(session) = env::var("TIMELINE_TEST_SESSION") else {
-        return;
-    };
+fn editor_fixture() {
     let exe = env::current_exe().unwrap();
-    let home = exe.parent().unwrap();
-    if exe.ends_with("winc.exe") || exe.ends_with("winc-pty.exe") {
-        let next = if exe.ends_with("winc.exe") && session == "no-prompt" {
-            "winc-pty.exe"
-        } else {
-            "codex.exe"
-        };
-        let status = fixture(home, next, &session).status().unwrap();
-        assert!(status.success());
+    if !exe.ends_with("winc.exe") {
         return;
     }
-    assert!(exe.ends_with("codex.exe"));
-    let start = Instant::now();
-    if session != "no-prompt" {
-        send(home, &session, "UserPromptSubmit", "apply_patch");
-    }
-    let prompt = start.elapsed();
-    let start = Instant::now();
-    send(home, &session, "PreToolUse", "apply_patch");
-    fs::write(home.join("demo").join(format!("{session}.txt")), "test").unwrap();
-    send(home, &session, "PostToolUse", "apply_patch");
-    println!(
-        "session={session} prompt={prompt:?} patch={:?}",
-        start.elapsed()
-    );
-    fs::write(home.join(format!("{session}.ready")), b"done").unwrap();
+    println!("editor ready");
+    io::stdout().flush().unwrap();
     let mut line = String::new();
     io::stdin().lock().read_line(&mut line).unwrap();
 }
 
-fn wait_for(mut check: impl FnMut() -> bool) {
+fn open_editor(home: &Path) -> Child {
+    let mut child = Command::new(home.join("winc.exe"))
+        .args(["--exact", "editor_fixture", "--nocapture"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut output = io::BufReader::new(child.stdout.take().unwrap());
+    let mut line = String::new();
+    while !line.contains("editor ready") {
+        assert_ne!(output.read_line(&mut line).unwrap(), 0);
+    }
+    // 保留输出管道，测试进程结束时还会打印测试摘要。
+    child.stdout = Some(output.into_inner());
+    child
+}
+
+fn close_editor(mut child: Child) {
+    drop(child.stdin.take());
+    assert!(child.wait().unwrap().success());
+}
+
+fn patch(home: &Path, session: &str) {
     let start = Instant::now();
-    while !check() {
-        assert!(start.elapsed() < Duration::from_secs(12), "timeout");
+    send(home, session, "PreToolUse", "apply_patch");
+    fs::write(home.join("demo").join(format!("{session}.txt")), "test").unwrap();
+    send(home, session, "PostToolUse", "apply_patch");
+    println!("session={session} patch={:?}", start.elapsed());
+}
+
+fn wait_for_exit(dir: &Path) {
+    let start = Instant::now();
+    while dir.join("endpoint.json").exists() {
+        assert!(start.elapsed() < Duration::from_secs(5), "collector still running");
         sleep(Duration::from_millis(40));
     }
 }
@@ -108,117 +104,100 @@ fn wait_for(mut check: impl FnMut() -> bool) {
 fn setup(home: &Path) -> PathBuf {
     let root = home.join("demo");
     fs::create_dir(&root).unwrap();
-    for exe in ["winc.exe", "winc-pty.exe", "codex.exe"] {
-        fs::copy(env::current_exe().unwrap(), home.join(exe)).unwrap();
-    }
+    fs::copy(env::current_exe().unwrap(), home.join("winc.exe")).unwrap();
     let base = home.join("AppData/Local/edit-timeline-winc");
     fs::create_dir_all(base.join("global")).unwrap();
     fs::write(base.join("global/enabled"), b"1").unwrap();
-    let path = root
-        .canonicalize()
-        .unwrap()
-        .to_string_lossy()
-        .to_lowercase();
+    let path = root.canonicalize().unwrap().to_string_lossy().to_lowercase();
     base.join(blake3::hash(path.as_bytes()).to_hex().as_str())
 }
 
-fn launch(home: &Path, session: &str) -> Child {
-    let mut child = fixture(home, "winc.exe", session)
-        .stdin(Stdio::piped())
-        .spawn()
-        .unwrap();
+#[test]
+fn shared_service_activates_only_on_demand_and_reuses_receiver() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    let dir = setup(home);
+    let first = open_editor(home);
+    assert!(!dir.exists());
+    send(home, "shell", "PreToolUse", "Bash");
+    send(home, "shell", "PostToolUse", "Bash");
+    assert!(!dir.exists());
+
     let start = Instant::now();
-    while !home.join(format!("{session}.ready")).exists() {
-        assert!(child.try_wait().unwrap().is_none(), "fixture exited");
-        if start.elapsed() > Duration::from_secs(10) {
-            let _ = child.kill();
-            let _ = child.wait();
-            panic!("Hook did not complete in session {session}");
-        }
-        sleep(Duration::from_millis(40));
-    }
-    child
-}
-
-#[test]
-fn automatic_capture_shares_one_receiver_and_releases_it() {
-    let temp = tempfile::tempdir().unwrap();
-    let home = temp.path();
-    let dir = setup(home);
+    send(home, "daemon", "UserPromptSubmit", "apply_patch");
+    println!("cold prompt={:?}", start.elapsed());
     let endpoint = dir.join("endpoint.json");
-    let mut first = launch(home, "one");
     let address = fs::read(&endpoint).unwrap();
-    let mut second = launch(home, "two");
-    assert_eq!(fs::read(&endpoint).unwrap(), address);
     let db = rusqlite::Connection::open(dir.join("history.sqlite")).unwrap();
-    let count = |prompt: &str| -> i64 {
-        db.query_row("SELECT count(*) FROM turns WHERE prompt=?", [prompt], |r| {
-            r.get(0)
-        })
-        .unwrap()
+    let count = || -> i64 {
+        db.query_row("SELECT count(*) FROM turns", [], |r| r.get(0)).unwrap()
     };
-    assert_eq!(count("one"), 1);
-    assert_eq!(count("two"), 1);
-    send(home, "outside", "UserPromptSubmit", "apply_patch");
-    assert_eq!(count("outside"), 0);
-    drop(first.stdin.take());
-    assert!(first.wait().unwrap().success());
+    assert_eq!(count(), 0);
+    patch(home, "daemon");
+    assert_eq!(count(), 1);
+    let second = open_editor(home);
+    close_editor(first);
+    sleep(Duration::from_millis(120));
+    send(home, "desktop", "UserPromptSubmit", "apply_patch");
+    patch(home, "desktop");
+    assert_eq!(count(), 2);
+    let matches: i64 = db.query_row(
+        "SELECT count(*) FROM turns WHERE prompt IN ('daemon','desktop')",
+        [],
+        |row| row.get(0),
+    ).unwrap();
+    assert_eq!(matches, 2);
     assert_eq!(fs::read(&endpoint).unwrap(), address);
-    // 窗口先退出，Codex 仍有打开的 stdin，此时接收端也必须退出。
-    second.kill().unwrap();
-    second.wait().unwrap();
-    wait_for(|| !endpoint.exists());
-    drop(second.stdin.take());
+    close_editor(second);
+    wait_for_exit(&dir);
+    // 模拟共享服务在 Winc 退出后继续执行补丁。
+    send(home, "closed", "UserPromptSubmit", "apply_patch");
+    patch(home, "closed");
+    assert!(!endpoint.exists());
+    assert_eq!(count(), 2);
 }
 
 #[test]
-fn first_patch_can_start_capture_without_prompt_or_terminal_variable() {
+fn first_patch_recovers_without_prompt_or_parent_link() {
     let temp = tempfile::tempdir().unwrap();
     let home = temp.path();
     let dir = setup(home);
-    let mut window = launch(home, "no-prompt");
+    let editor = open_editor(home);
+    patch(home, "no-prompt");
     let db = rusqlite::Connection::open(dir.join("history.sqlite")).unwrap();
-    let changes: String = db
-        .query_row("SELECT files FROM turns", [], |row| row.get(0))
-        .unwrap();
+    let changes: String = db.query_row("SELECT files FROM turns", [], |row| row.get(0)).unwrap();
     assert!(changes.contains("no-prompt.txt"));
     assert!(!dir.join("hook-prompt.log").exists());
-    assert!(fs::read_to_string(dir.join("hook-pre.log"))
-        .unwrap()
-        .contains("started"));
-    drop(window.stdin.take());
-    assert!(window.wait().unwrap().success());
-    wait_for(|| !dir.join("endpoint.json").exists());
+    close_editor(editor);
+    wait_for_exit(&dir);
 }
 
 #[test]
-fn marker_alone_exclusion_and_disabled_capture_never_start_a_receiver() {
+fn no_editor_or_excluded_or_disabled_project_does_not_start() {
     let temp = tempfile::tempdir().unwrap();
     let home = temp.path();
     let dir = setup(home);
     let base = dir.parent().unwrap();
-    let status = fixture(home, "codex.exe", "no-editor")
-        .stdin(Stdio::null())
-        .status()
-        .unwrap();
-    assert!(status.success());
+    send(home, "closed", "UserPromptSubmit", "apply_patch");
+    patch(home, "closed");
     assert!(!dir.exists());
-    // 只有一个同名编辑器祖先进程，缺少终端进程和环境标记时仍应拒绝。
-    let mut invalid = launch(home, "no-marker");
-    drop(invalid.stdin.take());
-    assert!(invalid.wait().unwrap().success());
-    assert!(!dir.exists());
+
+    let editor = open_editor(home);
     fs::create_dir(base.join("excluded")).unwrap();
     let marker = base.join("excluded").join(dir.file_name().unwrap());
     fs::write(&marker, b"1").unwrap();
-    for session in ["excluded", "disabled"] {
-        let mut window = launch(home, session);
-        drop(window.stdin.take());
-        assert!(window.wait().unwrap().success());
-        assert!(!dir.exists());
-        if session == "excluded" {
-            fs::remove_file(&marker).unwrap();
-            fs::remove_file(base.join("global/enabled")).unwrap();
-        }
-    }
+    send(home, "excluded", "UserPromptSubmit", "apply_patch");
+    patch(home, "excluded");
+    assert!(!dir.exists());
+    fs::remove_file(&marker).unwrap();
+    fs::remove_file(base.join("global/enabled")).unwrap();
+    patch(home, "disabled");
+    assert!(!dir.exists());
+
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("enabled"), b"1").unwrap();
+    patch(home, "allowed");
+    assert!(dir.join("history.sqlite").exists());
+    close_editor(editor);
+    wait_for_exit(&dir);
 }

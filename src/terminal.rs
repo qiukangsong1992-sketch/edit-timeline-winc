@@ -1,9 +1,8 @@
-//! 仅在已启用的项目中，由 Winc 内置终端里的 Codex 提交提示词时按需启动。
+//! Codex 可能在共享服务里运行 Hook。只在项目允许、同一登录会话有 Winc 时按需采集。
 use crate::{config, pipe, workspace};
-use anyhow::{ensure, Context, Result};
-use serde_json::{json, Value};
+use anyhow::Result;
+use serde_json::Value;
 use std::{
-    collections::HashMap,
     env,
     fs::{self, File, TryLockError},
     os::windows::{
@@ -11,89 +10,90 @@ use std::{
         io::{AsRawHandle, FromRawHandle, OwnedHandle},
     },
     path::{Path, PathBuf},
-    ptr::null,
+    ptr::{null, null_mut},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
     thread,
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
-use tokio::sync::mpsc;
+use tokio::sync::oneshot;
 use windows_sys::Win32::{
-    Foundation::{CloseHandle, INVALID_HANDLE_VALUE},
+    Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT},
+    Security::{GetTokenInformation, TokenStatistics, TOKEN_QUERY, TOKEN_STATISTICS},
     System::{
         Diagnostics::ToolHelp::{
             CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
             TH32CS_SNAPPROCESS,
         },
         Threading::{
-            CreateProcessW, OpenProcess, WaitForMultipleObjects, CREATE_NO_WINDOW, INFINITE,
-            PROCESS_INFORMATION, STARTUPINFOW,
+            CreateProcessW, GetCurrentProcess, OpenProcess, OpenProcessToken, WaitForSingleObject,
+            CREATE_NO_WINDOW, INFINITE, PROCESS_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION,
+            STARTUPINFOW,
         },
     },
 };
 
-// Winc 的常规实例使用 app，独立实例使用进程号。便携版还带有目录哈希。
-fn terminal_id() -> Option<String> {
-    let address = env::var("WINC_TERMINAL").ok()?;
-    let prefix = format!(r"\\.\pipe\winc-{}-", env::var("USERNAME").ok()?);
-    let suffix = address.strip_prefix(&prefix)?;
-    let id = if let Some((hash, id)) = suffix.split_once('-') {
-        if hash.len() != 16 || !hash.bytes().all(|c| c.is_ascii_hexdigit()) {
-            return None;
-        }
-        id
-    } else {
-        suffix
+// AuthenticationId 标识当前登录会话。不能让其他登录用户运行的 Winc 触发本用户的采集。
+fn logon(process: HANDLE) -> Option<(i32, u32)> {
+    let mut token = null_mut();
+    // SAFETY: 调用方在查询期间持有进程句柄，只请求读取令牌统计信息。
+    if unsafe { OpenProcessToken(process, TOKEN_QUERY, &mut token) } == 0 {
+        return None;
+    }
+    let token = unsafe { OwnedHandle::from_raw_handle(token) };
+    let mut stats = std::mem::MaybeUninit::<TOKEN_STATISTICS>::uninit();
+    let mut size = 0;
+    // SAFETY: 输出缓冲区与 TokenStatistics 类型及大小匹配，仅在查询成功时读取。
+    let ok = unsafe {
+        GetTokenInformation(
+            token.as_raw_handle(),
+            TokenStatistics,
+            stats.as_mut_ptr().cast(),
+            std::mem::size_of::<TOKEN_STATISTICS>() as u32,
+            &mut size,
+        )
     };
-    (id == "app" || id.parse::<u32>().is_ok()).then(|| id.to_owned())
+    if ok == 0 {
+        return None;
+    }
+    let id = unsafe { stats.assume_init() }.AuthenticationId;
+    Some((id.HighPart, id.LowPart))
 }
 
-// 部分命令解释器会过滤环境变量。缺少标记时要求命中完整的
-// Hook → Codex → winc-pty → Winc 进程链，不能仅凭系统里有 Winc 就采集。
-fn owners(id: Option<&str>) -> Option<[u32; 2]> {
-    // SAFETY: 只枚举进程信息；有效快照交给 OwnedHandle，退出作用域时关闭。
+// 仅在需要首次启动或当前实例退出时查找，已连接的补丁回调无需遍历进程。
+fn running_editor() -> Option<OwnedHandle> {
+    const SYNCHRONIZE: u32 = 0x00100000;
+    let user = logon(unsafe { GetCurrentProcess() })?;
+    // SAFETY: 快照句柄由 OwnedHandle 释放，枚举只读取进程名与进程号。
     let raw = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
     if raw == INVALID_HANDLE_VALUE {
         return None;
     }
     let snapshot = unsafe { OwnedHandle::from_raw_handle(raw) };
-    // SAFETY: PROCESSENTRY32W 仅含整数和定长字符数组，首个调用前还需要填好 dwSize。
     let mut entry: PROCESSENTRY32W = unsafe { std::mem::zeroed() };
     entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
-    let mut parents = HashMap::new();
-    // SAFETY: entry 的大小已按 Windows API 要求初始化，快照在整个循环中有效。
     let mut found = unsafe { Process32FirstW(snapshot.as_raw_handle(), &mut entry) };
     while found != 0 {
-        let end = entry.szExeFile.iter().position(|&c| c == 0)?;
-        let exe = String::from_utf16_lossy(&entry.szExeFile[..end]);
-        parents.insert(
-            entry.th32ProcessID,
-            (
-                entry.th32ParentProcessID,
-                exe.eq_ignore_ascii_case("codex.exe"),
-                exe.eq_ignore_ascii_case("winc-pty.exe"),
-                exe.eq_ignore_ascii_case("winc.exe"),
-            ),
-        );
-        found = unsafe { Process32NextW(snapshot.as_raw_handle(), &mut entry) };
-    }
-    let mut current = std::process::id();
-    let mut codex = None;
-    let mut in_terminal = false;
-    while let Some((parent, cli, pty, editor)) = parents.remove(&current) {
-        if cli && codex.is_none() {
-            codex = Some(current);
-        }
-        if pty && codex.is_some() {
-            in_terminal = true;
-        }
-        if editor {
-            match id {
-                None if !in_terminal => return None,
-                Some(id) if id != "app" && id.parse::<u32>().ok()? != current => return None,
-                _ => {}
+        let name = &entry.szExeFile;
+        if name.get(8) == Some(&0)
+            && String::from_utf16_lossy(&name[..8]).eq_ignore_ascii_case("winc.exe")
+        {
+            // SAFETY: 仅查询身份并等待退出，不读写其他进程内存。
+            let raw = unsafe {
+                OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, 0, entry.th32ProcessID)
+            };
+            if !raw.is_null() {
+                let editor = unsafe { OwnedHandle::from_raw_handle(raw) };
+                if logon(editor.as_raw_handle()) == Some(user)
+                    && unsafe { WaitForSingleObject(editor.as_raw_handle(), 0) } == WAIT_TIMEOUT
+                {
+                    return Some(editor);
+                }
             }
-            return Some([codex?, current]);
         }
-        current = parent;
+        found = unsafe { Process32NextW(snapshot.as_raw_handle(), &mut entry) };
     }
     None
 }
@@ -183,28 +183,18 @@ pub fn trace(dir: &Path, event: &Value, stage: &str, started: Instant) {
     let _ = fs::write(dir.join(format!("hook-{kind}.log")), line);
 }
 
-pub fn dispatch(cwd: &Path, mut event: Value) -> Result<()> {
+pub fn dispatch(cwd: &Path, event: Value) -> Result<()> {
     let started = Instant::now();
     let Some(root) = enabled_root(cwd)? else {
         return Ok(());
     };
     let dir = workspace(&root)?;
-    let marker = terminal_id();
-    let Some(pair) = owners(marker.as_deref()) else {
-        return Ok(());
-    };
-    // 首条消息可能超时或未收到，补丁开始时仍可独立登记会话、保存修改前快照。
-    // 只有结束事件时不能补造修改前的内容。
-    let can_start = event["hook_event_name"] != "PostToolUse";
-    if can_start {
-        event["_timelineOwners"] = json!(pair);
-    }
     let starting = !listening(&dir)?;
-    if starting && !can_start {
-        trace(&dir, &event, "receiver-missing", started);
-        return Ok(());
-    }
     if starting {
+        // 结束事件没有修改前的快照，不能单独启动采集或补造历史。
+        if event["hook_event_name"] == "PostToolUse" || running_editor().is_none() {
+            return Ok(());
+        }
         fs::create_dir_all(&dir)?;
         trace(&dir, &event, "starting", started);
         launch(&root)?;
@@ -219,76 +209,46 @@ pub fn dispatch(cwd: &Path, mut event: Value) -> Result<()> {
     result
 }
 
+// 进程句柄在目标退出后由 Windows 唤醒。多个 Winc 实例只需等待其中一个，
+// 它退出后再查一次，直到最后一个实例结束。Codex 共享服务的寿命与此无关。
+fn watch_editor(
+    mut editor: OwnedHandle,
+    stopped: Arc<AtomicBool>,
+) -> Result<oneshot::Receiver<()>> {
+    let (send, exit) = oneshot::channel();
+    thread::Builder::new().spawn(move || {
+        // SAFETY: 线程持有有效的进程句柄，等待期间不会关闭或替换它。
+        while unsafe { WaitForSingleObject(editor.as_raw_handle(), INFINITE) } == WAIT_OBJECT_0 {
+            let Some(next) = running_editor() else {
+                break;
+            };
+            editor = next;
+        }
+        stopped.store(true, Ordering::Relaxed);
+        let _ = send.send(());
+    })?;
+    Ok(exit)
+}
+
 pub fn run() -> Result<()> {
     let root = env::current_dir()?.canonicalize()?;
-    if owners(terminal_id().as_deref()).is_none() || enabled_root(&root)?.as_ref() != Some(&root) {
+    if enabled_root(&root)?.as_ref() != Some(&root) {
         return Ok(());
     }
+    // Hook 发起启动与子进程就绪之间可能刚好关掉 Winc。
+    let Some(editor) = running_editor() else {
+        return Ok(());
+    };
     let dir = workspace(&root)?;
-    fs::create_dir_all(&dir)?;
+    let stopped = Arc::new(AtomicBool::new(false));
+    let exit = watch_editor(editor, stopped.clone())?;
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?
-        .block_on(pipe::listen_terminal(root, dir))
-}
-
-type Pair = [u32; 2];
-
-// 同一目录的多个 Codex 会话共享接收端。用进程句柄等待退出，不轮询进程列表。
-pub struct Sessions {
-    clients: HashMap<String, Pair>,
-    send: mpsc::UnboundedSender<Pair>,
-    closed: mpsc::UnboundedReceiver<Pair>,
-}
-
-impl Sessions {
-    pub fn new() -> Self {
-        let (send, closed) = mpsc::unbounded_channel();
-        Self {
-            clients: HashMap::new(),
-            send,
-            closed,
-        }
-    }
-
-    pub fn accept(&mut self, event: &Value) -> Result<bool> {
-        let id = event["session_id"].as_str().context("缺少会话标识")?;
-        if event["hook_event_name"] == "PostToolUse" {
-            return Ok(self.clients.contains_key(id));
-        }
-        let pair: Pair = serde_json::from_value(event["_timelineOwners"].clone())?;
-        if !self.clients.values().any(|entry| *entry == pair) {
-            let codex = process_handle(pair[0])?;
-            let editor = process_handle(pair[1])?;
-            let send = self.send.clone();
-            thread::Builder::new().spawn(move || {
-                let handles = [codex.as_raw_handle(), editor.as_raw_handle()];
-                // SAFETY: 两个句柄归本线程所有，等待任意一方退出后一起释放。
-                unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, INFINITE) };
-                let _ = send.send(pair);
-            })?;
-        }
-        self.clients.insert(id.to_owned(), pair);
-        Ok(true)
-    }
-
-    pub async fn finished(&mut self) -> bool {
-        if self.clients.is_empty() {
-            // 启动请求被取消或握手失败时，不留下无人使用的采集器。
-            tokio::time::sleep(std::time::Duration::from_secs(6)).await;
-            return true;
-        }
-        if let Some(pair) = self.closed.recv().await {
-            self.clients.retain(|_, owner| *owner != pair);
-        }
-        self.clients.is_empty()
-    }
-}
-
-fn process_handle(pid: u32) -> Result<OwnedHandle> {
-    const SYNCHRONIZE: u32 = 0x00100000;
-    // SAFETY: 仅申请等待进程退出的权限，成功时将句柄所有权移入 OwnedHandle。
-    let handle = unsafe { OpenProcess(SYNCHRONIZE, 0, pid) };
-    ensure!(!handle.is_null(), "终端会话已经结束或无法访问");
-    Ok(unsafe { OwnedHandle::from_raw_handle(handle) })
+        .block_on(async {
+            tokio::select! {
+                _ = exit => Ok(()),
+                result = pipe::listen_terminal(root, dir, stopped) => result,
+            }
+        })
 }

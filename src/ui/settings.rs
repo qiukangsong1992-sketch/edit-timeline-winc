@@ -87,7 +87,7 @@ impl Settings {
         let mut capture = vec![json!({"type":"heading","text":"采集范围"})];
         capture.extend(controls);
         capture.push(muted(
-            "Winc 终端按 Codex 启动目录记录。桌面端请先打开时间线。退出 Winc 即停止。",
+            "全局采集包括未在 Winc 打开的项目。仅浏览代码不会启动采集器，退出 Winc 后停止。",
         ));
 
         // 每个输入框用独立容器占一列，窄侧栏由 Winc 自动换行。

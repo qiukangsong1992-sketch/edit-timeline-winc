@@ -96,7 +96,7 @@ pub(super) fn notice(status: Status, active: bool, show_guide: bool) -> Value {
     }
     if show_guide {
         children.push(super::muted(
-            "在 Winc 终端从项目根目录启动 Codex，发送消息后自动记录。使用桌面端或外部终端时，请先点一次时间线。",
+            "Winc 运行时，Codex 发送消息后自动记录，无需先打开时间线。全局采集也包括未在 Winc 打开的项目。",
         ));
         children.push(super::muted(
             "手动保存或脚本写入不会单独记录。可复制以下规则到 AGENTS.md。",
@@ -312,7 +312,7 @@ mod tests {
         assert!(!compact.contains("发送消息后自动记录"));
         let guide = notice(Status::Trusted, true, true);
         let reminder = guide["children"][1]["text"].as_str().unwrap();
-        assert!(reminder.contains("请先点一次时间线"));
+        assert!(reminder.contains("未在 Winc 打开的项目"));
         assert!(reminder.contains("发送消息后自动记录"));
         let instructions = guide["children"][2]["text"].as_str().unwrap();
         assert!(instructions.contains("AGENTS.md"));
