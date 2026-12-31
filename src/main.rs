@@ -1,6 +1,7 @@
 mod capture;
 mod config;
 mod history;
+mod mcp;
 mod pipe;
 mod retention;
 mod terminal;
@@ -9,7 +10,7 @@ mod ui;
 use anyhow::{Context, Result};
 use serde_json::Value;
 use std::fs::{File, OpenOptions};
-use std::io::{self, Read};
+use std::io;
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
@@ -64,18 +65,13 @@ fn last_window_releases_project() -> Result<()> {
     Ok(())
 }
 
-fn hook() -> Result<()> {
-    // 每次 Hook 只接收一个 JSON 对象。读到对象末尾即可处理，不等待调用方关掉 stdin。
-    let input = io::BufReader::new(io::stdin().lock().take(pipe::MAX_INPUT as u64));
-    let event = serde_json::Deserializer::from_reader(input)
-        .into_iter::<Value>()
-        .next()
-        .context("缺少 Hook 数据")??;
-    // 旧 Codex 会话可能还持有升级前的宽匹配配置，直接跳过无关事件。
+fn capture_event(event: Value) -> Result<()> {
     if !capture::accepts(&event) {
         return Ok(());
     }
-    let cwd = Path::new(event["cwd"].as_str().context("缺少 cwd")?).canonicalize()?;
+    let path = Path::new(event["cwd"].as_str().context("缺少 cwd")?);
+    anyhow::ensure!(path.is_absolute(), "工作目录必须为绝对路径");
+    let cwd = path.canonicalize()?;
 
     // 已打开的时间线仍可接收桌面端和外部终端的事件，不要求它们来自 Winc。
     for root in cwd.ancestors() {
@@ -96,15 +92,11 @@ fn hook() -> Result<()> {
 }
 
 fn main() -> Result<()> {
-    if std::env::args().nth(1).as_deref() == Some("terminal") {
-        return terminal::run();
+    match std::env::args().nth(1).as_deref() {
+        None => ui::run(),
+        Some("mcp") => mcp::serve(io::stdin().lock(), io::stdout().lock()),
+        Some("terminal") => terminal::run(),
+        // 升级前的 Codex 会话可能仍调用旧参数，不能把 Hook 输入发给界面。
+        _ => Ok(()),
     }
-    if std::env::args().nth(1).as_deref() == Some("hook") {
-        // 记录失败不能阻止 Codex 的编辑。标准输出留给 Hook 协议。
-        if let Err(error) = hook() {
-            eprintln!("edit-timeline-codex: {error:#}");
-        }
-        return Ok(());
-    }
-    ui::run()
 }

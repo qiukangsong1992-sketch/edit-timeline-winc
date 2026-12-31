@@ -1,4 +1,4 @@
-use crate::config;
+use crate::{config, mcp};
 use anyhow::{ensure, Context, Result};
 use serde_json::{json, Value};
 use std::{
@@ -13,6 +13,8 @@ use std::{
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Status {
+    Legacy,
+    Unavailable,
     Off,
     Excluded,
     Checking,
@@ -26,6 +28,8 @@ pub(super) enum Status {
 impl Status {
     pub fn label(self) -> &'static str {
         match self {
+            Self::Legacy => "待升级",
+            Self::Unavailable => "MCP 不可用",
             Self::Off => "未开启",
             Self::Excluded => "已排除",
             Self::Checking => "检测中…",
@@ -40,8 +44,8 @@ impl Status {
     fn indicator(self) -> Value {
         let color = match self {
             Self::Trusted => "#52BC77",
-            Self::Pending | Self::Unknown => "#D9A441",
-            Self::Invalid | Self::Disabled => "#F16C70",
+            Self::Pending | Self::Unknown | Self::Legacy => "#D9A441",
+            Self::Invalid | Self::Disabled | Self::Unavailable => "#F16C70",
             Self::Checking => "#649DE6",
             Self::Off | Self::Excluded => "#9299A6",
         };
@@ -58,9 +62,13 @@ impl Status {
 
     fn hint(self) -> Option<&'static str> {
         match self {
-            Self::Pending => Some("请在 /hooks 中信任本插件的三条命令"),
-            Self::Disabled => Some("请在 /hooks 中启用本插件的命令"),
-            Self::Invalid => Some("请检查 hooks.json，重新配置 Hook 后重启 Codex。"),
+            Self::Legacy => Some("旧版命令已停用。请配置 MCP，重启 Codex 后在 /hooks 重新信任。"),
+            Self::Unavailable => {
+                Some("请在 Codex 的 /mcp 中检查 edit_timeline_codex，确认已连接。")
+            }
+            Self::Pending => Some("请在 /hooks 中信任本插件的三项 MCP Hook"),
+            Self::Disabled => Some("请在 /hooks 中启用本插件的三项 Hook"),
+            Self::Invalid => Some("请检查 config.toml 和 hooks.json，重新配置 MCP 后重启 Codex。"),
             Self::Unknown => Some("请检查 Codex CLI 或在 /hooks 中核对"),
             _ => None,
         }
@@ -110,15 +118,17 @@ pub(super) fn notice(status: Status, active: bool, show_guide: bool) -> Value {
     json!({"type":"box","gap":4,"children":children})
 }
 
-// 只认当前插件在用户配置中注册的三条命令。其他插件也可能匹配 apply_patch。
-fn classify(entry: &Value, command: &str) -> Result<Status> {
+// 同时核对服务和工具，避免误认其他插件的 apply_patch Hook。
+fn classify(entry: &Value) -> Result<Status> {
     let hooks = entry["hooks"].as_array().context("未返回 Hook 列表")?;
     let mut result = Status::Trusted;
     for event in ["userPromptSubmit", "preToolUse", "postToolUse"] {
         let mut matches = hooks.iter().filter(|hook| {
             hook["source"] == "user"
                 && hook["eventName"] == event
-                && hook["command"] == command
+                && hook["handlerType"] == "mcpTool"
+                && hook["server"] == mcp::SERVER
+                && hook["tool"] == mcp::TOOL
                 && (event == "userPromptSubmit" || hook["matcher"] == config::PATCH_MATCHER)
         });
         let Some(hook) = matches.next() else {
@@ -167,7 +177,6 @@ fn cli_path() -> Result<PathBuf> {
 
 fn query(root: &Path) -> Result<Status> {
     let exe = cli_path()?;
-    let command = config::command(&env::current_exe()?)?;
     let mut child = Command::new(&exe)
         .arg("app-server")
         .current_dir(exe.parent().context("无效的 CLI 路径")?)
@@ -197,16 +206,38 @@ fn query(root: &Path) -> Result<Status> {
                 let Ok(message) = serde_json::from_str::<Value>(&line) else {
                     continue;
                 };
-                if message["id"] == 2 {
-                    let _ = tx.send(message);
-                    break;
+                if message["id"] == 2 || message["id"] == 3 {
+                    let last = message["id"] == 3;
+                    if tx.send(message).is_err() || last {
+                        break;
+                    }
                 }
             }
         });
         let response = rx.recv_timeout(Duration::from_secs(12))?;
         let entry = &response["result"]["data"][0];
         ensure!(entry.is_object(), "Codex 未返回项目状态");
-        classify(entry, &command)
+        let status = classify(entry)?;
+        if status != Status::Trusted {
+            return Ok(status);
+        }
+        // 只探测本插件，不枚举其他 MCP 服务，也不启动模型对话。
+        let request = json!({"jsonrpc":"2.0","id":3,"method":"mcpServerStatus/list",
+            "params":{"serverName":mcp::SERVER,"detail":"toolsAndAuthOnly"}});
+        writeln!(input, "{request}")?;
+        let response = rx.recv_timeout(Duration::from_secs(10))?;
+        let ready = response["result"]["data"]
+            .as_array()
+            .is_some_and(|servers| {
+                servers
+                    .iter()
+                    .any(|s| s["name"] == mcp::SERVER && s["tools"].get(mcp::TOOL).is_some())
+            });
+        Ok(if ready {
+            Status::Trusted
+        } else {
+            Status::Unavailable
+        })
     })();
     drop(child.stdin.take());
     // 正常关闭时让 Codex 有机会完成清理。无响应时只结束本次检测启动的子进程。
@@ -256,6 +287,12 @@ impl Probe {
         if let Some(slot) = &self.slot {
             return slot.get().copied().unwrap_or(Status::Checking);
         }
+        // 初次配置 MCP 就会创建 config.toml，此时用户可能还没有任何信任记录。
+        if std::fs::read_to_string(path.with_file_name("config.toml"))
+            .is_ok_and(|text| !text.contains("hooks.state"))
+        {
+            return Status::Pending;
+        }
         let slot = Arc::new(OnceLock::new());
         self.slot = Some(slot.clone());
         let root = root.to_owned();
@@ -277,7 +314,7 @@ mod tests {
         let mut hooks = vec![];
         for name in ["userPromptSubmit", "preToolUse", "postToolUse"] {
             hooks.push(json!({
-                "eventName":name, "command":"timeline hook", "source":"user",
+                "eventName":name, "handlerType":"mcpTool","server":mcp::SERVER,"tool":mcp::TOOL, "source":"user",
                 "enabled":true, "trustStatus":"trusted",
                 "matcher": (name != "userPromptSubmit").then_some("^apply_patch$")
             }));
@@ -288,7 +325,7 @@ mod tests {
     #[test]
     fn require_all_three_enabled_and_trusted() {
         let mut entry = listed();
-        let status = |v: &Value| classify(v, "timeline hook").unwrap();
+        let status = |v: &Value| classify(v).unwrap();
         assert_eq!(status(&entry), Status::Trusted);
         entry["hooks"][0]["trustStatus"] = json!("untrusted");
         assert_eq!(status(&entry), Status::Pending);
@@ -296,12 +333,12 @@ mod tests {
         assert_eq!(status(&entry), Status::Pending);
         entry["hooks"][1]["enabled"] = json!(false);
         assert_eq!(status(&entry), Status::Disabled);
-        entry["hooks"][2]["command"] = json!("other hook");
+        entry["hooks"][2]["server"] = json!("other hook");
         assert_eq!(status(&entry), Status::Invalid);
         let mut entry = listed();
         entry["hooks"][1]["matcher"] = json!(".*");
         assert_eq!(status(&entry), Status::Invalid);
-        assert!(classify(&json!({}), "timeline hook").is_err());
+        assert!(classify(&json!({})).is_err());
     }
 
     #[test]

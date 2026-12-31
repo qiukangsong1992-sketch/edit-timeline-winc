@@ -1,3 +1,4 @@
+mod common;
 use serde_json::{json, Value};
 use std::{
     fs,
@@ -18,28 +19,10 @@ fn hook(home: &Path, root: &Path, event: &str, call: &str) {
 }
 
 fn send_hook(home: &Path, root: &Path, event: &str, call: &str, tool: &str) {
-    let mut child = plugin(home)
-        .arg("hook")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
     let data = json!({"hook_event_name":event,"session_id":"s","turn_id":"t","tool_use_id":call,
         "cwd":root,"tool_name":tool,"prompt":"更新中文文件",
         "tool_input":{"command":"*** Begin Patch\n*** Update File: 中文.js\n*** Update File: other.js\n*** End Patch"}});
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(data.to_string().as_bytes())
-        .unwrap();
-    let output = child.wait_with_output().unwrap();
-    assert!(
-        output.status.success() && output.stderr.is_empty(),
-        "{:?}",
-        output
-    );
+    common::Client::start(home).send(data);
 }
 
 fn send(input: &mut impl Write, method: &str, args: Value) {
@@ -104,7 +87,7 @@ fn sidebar_and_hooks() {
     );
     // 未配置时保留快捷入口，但设置详情必须随按钮切换，展开不能写入配置。
     let initial = reply(&mut reader, "winc/render");
-    assert!(initial.to_string().contains("为本项目配置 Hook"));
+    assert!(initial.to_string().contains("为本项目配置 MCP"));
     assert!(initial.to_string().contains("apply_patch"));
     assert!(initial.to_string().contains("查看 AGENTS.md 建议"));
     send(&mut input, "winc/click", json!({"id":"agents-guide"}));
@@ -139,7 +122,7 @@ fn sidebar_and_hooks() {
     assert!(details.contains("重新检测"));
     send(&mut input, "winc/click", json!({"id":"check-hooks"}));
     assert_eq!(reply(&mut reader, "winc/render").to_string(), details);
-    assert!(details.contains("重新配置 Hook"));
+    assert!(details.contains("重新配置 MCP"));
     assert!(details.contains("停用本项目采集"));
     send(&mut input, "winc/click", json!({"id":"settings"}));
     assert_eq!(reply(&mut reader, "winc/render"), configured);
@@ -389,7 +372,7 @@ fn remove_hooks_for_all_projects_and_reinstall_locally() {
     let (mut child, mut input, mut reader) = open_settings();
     assert!(reply(&mut reader, "winc/render")
         .to_string()
-        .contains("一键配置 Hook"));
+        .contains("启用 MCP"));
     for id in ["install", "global"] {
         send(&mut input, "winc/click", json!({"id":id}));
         reply(&mut reader, "winc/render");
@@ -415,6 +398,14 @@ fn remove_hooks_for_all_projects_and_reinstall_locally() {
         .as_array_mut()
         .unwrap()
         .push(other.clone());
+    assert_eq!(
+        mixed["hooks"]["PostToolUse"][0]["hooks"][0]["type"],
+        "mcp_tool"
+    );
+    let toml = home.join(".codex/config.toml");
+    assert!(fs::read_to_string(&toml)
+        .unwrap()
+        .contains("edit_timeline_codex"));
     let installed = mixed.to_string();
     fs::write(&config, &installed).unwrap();
 
@@ -438,6 +429,10 @@ fn remove_hooks_for_all_projects_and_reinstall_locally() {
     let panel = reply(&mut reader, "winc/render").to_string();
     assert!(panel.contains("Hook 未开启") && panel.contains("1 条记录"));
     let remaining: Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
+    assert!(!fs::read_to_string(&toml)
+        .unwrap()
+        .contains("edit_timeline_codex"));
+    assert!(!remaining.to_string().contains("edit_timeline_codex"));
     assert_eq!(remaining["extra"], 42);
     assert_eq!(
         remaining["hooks"]["PreToolUse"],

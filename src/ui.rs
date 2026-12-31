@@ -167,14 +167,17 @@ impl View {
             let excluded = config::exclusions()?;
             let blocked = config::blocked(&p.root, &excluded);
             let enabled = (global || local) && !blocked;
-            let configured = config::configured();
-            let installed = matches!(configured, Ok(true));
+            let configured = config::setup();
+            let installed = matches!(configured, Ok(config::Setup::Ready));
+            let legacy = matches!(configured, Ok(config::Setup::Legacy));
             let active = enabled && installed;
             if !active {
                 self.probe = Probe::default();
             }
             let status = if blocked {
                 Status::Excluded
+            } else if legacy {
+                Status::Legacy
             } else if configured.is_err() || (enabled && !installed) {
                 Status::Invalid
             } else if !enabled {
@@ -214,7 +217,7 @@ impl View {
                 if panel.confirm == Some(Confirmation::RemoveHooks) {
                     controls.push(json!({
                         "type":"text", "tone":"warning",
-                        "text":"移除本插件的 Hook 并停止所有项目采集？保留历史快照、排除设置和其他插件的 Hook。"
+                        "text":"移除本插件的 MCP 和 Hook，停止所有项目采集？保留历史快照和其他插件的配置。"
                     }));
                     controls.push(row(vec![
                         button("cancel-remove", "取消"),
@@ -226,13 +229,13 @@ impl View {
                     if global || !blocked {
                         let id = if global { "repair" } else { "install" };
                         let text = if installed && (global || local) {
-                            "重新配置 Hook"
+                            "重新配置 MCP"
                         } else {
-                            "一键配置 Hook"
+                            "启用 MCP"
                         };
                         actions.push(button(id, text));
                     }
-                    actions.push(button("remove-hooks", "移除 Hook"));
+                    actions.push(button("remove-hooks", "移除 MCP 和 Hook"));
                     controls.push(row(actions));
                 }
                 nodes = panel.render(p, info, count, controls, self.clearing);
@@ -256,10 +259,10 @@ impl View {
                 ]);
                 nodes.push(json!({"type":"box", "gap":4, "children":[toolbar, info]}));
                 if !blocked && global && !installed {
-                    nodes.push(button("repair", "修复全局 Hook"));
+                    nodes.push(button("repair", "为全局采集配置 MCP"));
                 } else if !blocked && !active {
                     nodes.push(muted("仅记录本项目，提示词和文件快照保存在本机。"));
-                    nodes.push(button("install", "为本项目配置 Hook"));
+                    nodes.push(button("install", "为本项目配置 MCP"));
                 }
                 let key = self.query.trim().to_lowercase();
                 let filtered: Vec<_> = self
@@ -343,7 +346,7 @@ impl View {
                 notify_windows()?;
                 send(
                     "winc/notify",
-                    json!({"message":"已移除本插件的 Hook，所有项目已停止采集。请重启 Codex 让旧会话卸载命令。"}),
+                    json!({"message":"已移除本插件的 MCP 和 Hook。请重启 Codex，在 /hooks 核对其他命令的信任状态。"}),
                     None,
                 )?;
             }
@@ -392,7 +395,7 @@ impl View {
                 self.probe = Probe::default();
                 notify_windows()?;
                 let notice = if install {
-                    "重启 Codex 后通过 /hooks 检查并信任三个 Hook"
+                    "已配置 MCP。请重启 Codex，在 /hooks 核对并信任本插件的三项 Hook。"
                 } else if !all && global.join("enabled").is_file() {
                     "已取消单独开启，当前仍按全局设置采集"
                 } else if all {
@@ -491,14 +494,6 @@ impl View {
                 };
                 if let Some(path) = args["workspace"]["path"].as_str() {
                     self.project = Some(Project::open(path, tx.clone())?);
-                }
-                // 只在插件启动时迁移已注册的命令，不在每次刷新或 Codex 调用时改写配置。
-                if msg["method"] == "winc/initialize" && config::migrate()? {
-                    send(
-                        "winc/notify",
-                        json!({"message":"已更新 Hook，仅记录 apply_patch 修改。请重启 Codex，在 /hooks 中核对并信任命令。"}),
-                        None,
-                    )?;
                 }
             }
             "winc/pageOpened" => {

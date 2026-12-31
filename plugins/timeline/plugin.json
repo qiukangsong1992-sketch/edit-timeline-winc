@@ -4,8 +4,8 @@
   "type": "code",
   "id": "karson1992.edit-timeline",
   "name": "edit-timeline-codex",
-  "description": "Winc 运行时按需记录 Codex 的 apply_patch 改动，支持内置终端、外部终端和桌面端的本地 Hook。",
-  "version": "0.1.4-beta.3",
+  "description": "用本地 MCP 记录 Codex 的 apply_patch 改动，查看差异并恢复文件。可切回命令 Hook。",
+  "version": "0.1.4-beta.4",
   "license": "MIT",
   "winc": ">=0.4.0",
   "categories": [
