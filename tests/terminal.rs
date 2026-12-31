@@ -96,7 +96,10 @@ fn patch(home: &Path, session: &str) {
 fn wait_for_exit(dir: &Path) {
     let start = Instant::now();
     while dir.join("endpoint.json").exists() {
-        assert!(start.elapsed() < Duration::from_secs(5), "collector still running");
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "collector still running"
+        );
         sleep(Duration::from_millis(40));
     }
 }
@@ -108,7 +111,11 @@ fn setup(home: &Path) -> PathBuf {
     let base = home.join("AppData/Local/edit-timeline-winc");
     fs::create_dir_all(base.join("global")).unwrap();
     fs::write(base.join("global/enabled"), b"1").unwrap();
-    let path = root.canonicalize().unwrap().to_string_lossy().to_lowercase();
+    let path = root
+        .canonicalize()
+        .unwrap()
+        .to_string_lossy()
+        .to_lowercase();
     base.join(blake3::hash(path.as_bytes()).to_hex().as_str())
 }
 
@@ -130,7 +137,8 @@ fn shared_service_activates_only_on_demand_and_reuses_receiver() {
     let address = fs::read(&endpoint).unwrap();
     let db = rusqlite::Connection::open(dir.join("history.sqlite")).unwrap();
     let count = || -> i64 {
-        db.query_row("SELECT count(*) FROM turns", [], |r| r.get(0)).unwrap()
+        db.query_row("SELECT count(*) FROM turns", [], |r| r.get(0))
+            .unwrap()
     };
     assert_eq!(count(), 0);
     patch(home, "daemon");
@@ -141,11 +149,13 @@ fn shared_service_activates_only_on_demand_and_reuses_receiver() {
     send(home, "desktop", "UserPromptSubmit", "apply_patch");
     patch(home, "desktop");
     assert_eq!(count(), 2);
-    let matches: i64 = db.query_row(
-        "SELECT count(*) FROM turns WHERE prompt IN ('daemon','desktop')",
-        [],
-        |row| row.get(0),
-    ).unwrap();
+    let matches: i64 = db
+        .query_row(
+            "SELECT count(*) FROM turns WHERE prompt IN ('daemon','desktop')",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
     assert_eq!(matches, 2);
     assert_eq!(fs::read(&endpoint).unwrap(), address);
     close_editor(second);
@@ -165,7 +175,9 @@ fn first_patch_recovers_without_prompt_or_parent_link() {
     let editor = open_editor(home);
     patch(home, "no-prompt");
     let db = rusqlite::Connection::open(dir.join("history.sqlite")).unwrap();
-    let changes: String = db.query_row("SELECT files FROM turns", [], |row| row.get(0)).unwrap();
+    let changes: String = db
+        .query_row("SELECT files FROM turns", [], |row| row.get(0))
+        .unwrap();
     assert!(changes.contains("no-prompt.txt"));
     assert!(!dir.join("hook-prompt.log").exists());
     close_editor(editor);

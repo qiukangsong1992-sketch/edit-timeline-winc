@@ -82,7 +82,11 @@ fn running_editor() -> Option<OwnedHandle> {
         {
             // SAFETY: 仅查询身份并等待退出，不读写其他进程内存。
             let raw = unsafe {
-                OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, 0, entry.th32ProcessID)
+                OpenProcess(
+                    PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE,
+                    0,
+                    entry.th32ProcessID,
+                )
             };
             if !raw.is_null() {
                 let editor = unsafe { OwnedHandle::from_raw_handle(raw) };
