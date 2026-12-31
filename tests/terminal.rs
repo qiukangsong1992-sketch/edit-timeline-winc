@@ -15,6 +15,7 @@ fn send(home: &Path, session: &str, kind: &str, tool: &str) {
         .env("USERPROFILE", home)
         .env("CODEX_HOME", home.join(".codex"))
         .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
@@ -25,9 +26,11 @@ fn send(home: &Path, session: &str, kind: &str, tool: &str) {
         "tool_input":{"command":format!("*** Begin Patch\n*** Add File: {session}.txt\n*** End Patch")}
     });
     write!(child.stdin.take().unwrap(), "{event}").unwrap();
+    println!("sent {session} {kind}");
     let out = child.wait_with_output().unwrap();
+    println!("completed {session} {kind}");
     assert!(
-        out.status.success() && out.stderr.is_empty(),
+        out.status.success() && out.stdout.is_empty() && out.stderr.is_empty(),
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
@@ -101,10 +104,16 @@ fn launch(home: &Path, session: &str) -> Child {
         .stdin(Stdio::piped())
         .spawn()
         .unwrap();
-    wait_for(|| {
+    let start = Instant::now();
+    while !home.join(format!("{session}.ready")).exists() {
         assert!(child.try_wait().unwrap().is_none(), "fixture exited");
-        home.join(format!("{session}.ready")).exists()
-    });
+        if start.elapsed() > Duration::from_secs(10) {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("Hook did not complete in session {session}");
+        }
+        sleep(Duration::from_millis(40));
+    }
     child
 }
 

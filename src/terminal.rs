@@ -16,7 +16,7 @@ use std::{
 };
 use tokio::sync::mpsc;
 use windows_sys::Win32::{
-    Foundation::INVALID_HANDLE_VALUE,
+    Foundation::{SetHandleInformation, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE},
     System::{
         Diagnostics::ToolHelp::{
             CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
@@ -129,7 +129,18 @@ pub fn dispatch(cwd: &Path, mut event: Value) -> Result<()> {
         };
         event["_timelineOwners"] = json!(pair);
         if !listening(&dir)? {
-            // 不继承 Hook 的管道，否则 Codex 会一直等待输出流关闭。
+            // Windows 创建子进程时，即使指定了空标准流，也可能复制原来的可继承
+            // 管道句柄。先清除继承位，避免 Codex 等到采集器退出才读到 EOF。
+            for handle in [
+                std::io::stdin().as_raw_handle(),
+                std::io::stdout().as_raw_handle(),
+                std::io::stderr().as_raw_handle(),
+            ] {
+                if !handle.is_null() && handle != INVALID_HANDLE_VALUE {
+                    // SAFETY: 仅修改当前短生命周期 Hook 自己的标准句柄，不关闭句柄。
+                    unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0) };
+                }
+            }
             Command::new(env::current_exe()?)
                 .arg("terminal")
                 .current_dir(&root)
