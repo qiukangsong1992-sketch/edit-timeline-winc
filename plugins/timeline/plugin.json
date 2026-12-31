@@ -5,7 +5,7 @@
   "id": "karson1992.edit-timeline",
   "name": "edit-timeline-codex",
   "description": "终端自动采集测试版。在 Winc 内置终端使用 Codex 时，发送消息即可开始记录。桌面端请先打开时间线。",
-  "version": "0.1.4-beta.1",
+  "version": "0.1.4-beta.2",
   "license": "MIT",
   "winc": ">=0.4.0",
   "categories": [

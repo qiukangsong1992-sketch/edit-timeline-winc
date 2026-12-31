@@ -54,9 +54,11 @@ impl Endpoint {
 
 // Hook 只向当前用户目录登记的本机管道发送数据，双方核对本次启动的随机凭据。
 pub fn forward(dir: &Path, data: &[u8], starting: bool) -> Result<()> {
+    ensure!(data.len() <= MAX_INPUT, "Hook 输入过大");
     let runtime = Builder::new_current_thread().enable_all().build()?;
     runtime.block_on(async {
-        timeout(Duration::from_secs(12), async {
+        // 预留 Codex 启动命令解释器、回收进程的时间。超时后插件放弃本次回调。
+        timeout(Duration::from_secs(4), async {
             let mut attempts = 0;
             let (mut pipe, ep) = loop {
                 let registered = fs::read(dir.join("endpoint.json"));
@@ -72,11 +74,8 @@ pub fn forward(dir: &Path, data: &[u8], starting: bool) -> Result<()> {
                 }
                 // 主窗口刚关闭或前一次扫描尚未完成，给接管窗口留出时间。
                 attempts += 1;
-                if attempts > 80
-                    || (!starting
-                        && !crate::project_open(dir)?
-                        && !crate::terminal::listening(dir)?)
-                {
+                ensure!(attempts <= 50, "接收端未能及时启动");
+                if !starting && !crate::project_open(dir)? && !crate::terminal::listening(dir)? {
                     return Ok(());
                 }
                 sleep(Duration::from_millis(30)).await;

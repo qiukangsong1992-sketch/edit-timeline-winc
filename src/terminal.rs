@@ -7,22 +7,26 @@ use std::{
     env,
     fs::{self, File, TryLockError},
     os::windows::{
+        ffi::OsStrExt,
         io::{AsRawHandle, FromRawHandle, OwnedHandle},
-        process::CommandExt,
     },
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    ptr::{null, null_mut},
     thread,
+    time::{Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::sync::mpsc;
 use windows_sys::Win32::{
-    Foundation::{SetHandleInformation, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE},
+    Foundation::{CloseHandle, INVALID_HANDLE_VALUE},
     System::{
         Diagnostics::ToolHelp::{
             CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
             TH32CS_SNAPPROCESS,
         },
-        Threading::{OpenProcess, WaitForMultipleObjects, CREATE_NO_WINDOW, INFINITE},
+        Threading::{
+            CreateProcessW, OpenProcess, WaitForMultipleObjects, CREATE_NO_WINDOW, INFINITE,
+            PROCESS_INFORMATION, STARTUPINFOW,
+        },
     },
 };
 
@@ -42,9 +46,9 @@ fn terminal_id() -> Option<String> {
     (id == "app" || id.parse::<u32>().is_ok()).then(|| id.to_owned())
 }
 
-// 环境变量会被子进程继承，不能单凭它认定窗口仍在。仅在提交提示词时核对
-// Hook → Codex → Winc 的父进程链，不读取其他进程的命令行、环境或文件。
-fn owners(id: &str) -> Option<[u32; 2]> {
+// 部分命令解释器会过滤环境变量。缺少标记时要求命中完整的
+// Hook → Codex → winc-pty → Winc 进程链，不能仅凭系统里有 Winc 就采集。
+fn owners(id: Option<&str>) -> Option<[u32; 2]> {
     // SAFETY: 只枚举进程信息；有效快照交给 OwnedHandle，退出作用域时关闭。
     let raw = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
     if raw == INVALID_HANDLE_VALUE {
@@ -65,6 +69,7 @@ fn owners(id: &str) -> Option<[u32; 2]> {
             (
                 entry.th32ParentProcessID,
                 exe.eq_ignore_ascii_case("codex.exe"),
+                exe.eq_ignore_ascii_case("winc-pty.exe"),
                 exe.eq_ignore_ascii_case("winc.exe"),
             ),
         );
@@ -72,13 +77,19 @@ fn owners(id: &str) -> Option<[u32; 2]> {
     }
     let mut current = std::process::id();
     let mut codex = None;
-    while let Some((parent, cli, editor)) = parents.remove(&current) {
+    let mut in_terminal = false;
+    while let Some((parent, cli, pty, editor)) = parents.remove(&current) {
         if cli && codex.is_none() {
             codex = Some(current);
         }
+        if pty && codex.is_some() {
+            in_terminal = true;
+        }
         if editor {
-            if id != "app" && id.parse::<u32>().ok()? != current {
-                return None;
+            match id {
+                None if !in_terminal => return None,
+                Some(id) if id != "app" && id.parse::<u32>().ok()? != current => return None,
+                _ => {}
             }
             return Some([codex?, current]);
         }
@@ -114,51 +125,93 @@ pub fn listening(dir: &Path) -> Result<bool> {
     }
 }
 
-pub fn dispatch(cwd: &Path, mut event: Value) -> Result<()> {
-    let Some(id) = terminal_id() else {
-        return Ok(());
+fn launch(root: &Path) -> Result<()> {
+    // 只清理 stdin/stdout/stderr 不足以处理外层 shell 复制的管道句柄。
+    // 创建接收器时关闭全部句柄继承，避免 Hook 结束后 Codex 仍等不到 EOF。
+    let exe: Vec<u16> = env::current_exe()?.as_os_str().encode_wide().chain([0]).collect();
+    let cwd: Vec<u16> = root.as_os_str().encode_wide().chain([0]).collect();
+    let mut args: Vec<u16> = "edit-timeline-winc.exe terminal\0".encode_utf16().collect();
+    // SAFETY: 初始化 Win32 输入及输出结构，路径以零结束，命令行使用可写缓冲区。
+    let mut startup: STARTUPINFOW = unsafe { std::mem::zeroed() };
+    startup.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
+    let mut process: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
+    let ok = unsafe {
+        CreateProcessW(
+            exe.as_ptr(),
+            args.as_mut_ptr(),
+            null(),
+            null(),
+            0,
+            CREATE_NO_WINDOW,
+            null(),
+            cwd.as_ptr(),
+            &startup,
+            &mut process,
+        )
     };
+    if ok == 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    // SAFETY: 成功后两个句柄属于本进程，接收器自行等待终端结束。
+    unsafe {
+        CloseHandle(process.hThread);
+        CloseHandle(process.hProcess);
+    }
+    Ok(())
+}
+
+// 仅保留三类事件各自最后一次的时序。不写提示词、文件内容或项目路径。
+pub fn trace(dir: &Path, event: &Value, stage: &str, started: Instant) {
+    let kind = match event["hook_event_name"].as_str() {
+        Some("UserPromptSubmit") => "prompt",
+        Some("PreToolUse") => "pre",
+        Some("PostToolUse") => "post",
+        _ => return,
+    };
+    let stamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
+    let line = format!("{} {stage} {}ms\n", stamp.as_secs(), started.elapsed().as_millis());
+    let _ = fs::write(dir.join(format!("hook-{kind}.log")), line);
+}
+
+pub fn dispatch(cwd: &Path, mut event: Value) -> Result<()> {
+    let started = Instant::now();
     let Some(root) = enabled_root(cwd)? else {
         return Ok(());
     };
     let dir = workspace(&root)?;
-    let prompt = event["hook_event_name"] == "UserPromptSubmit";
-    if prompt {
-        let Some(pair) = owners(&id) else {
-            return Ok(());
-        };
+    let marker = terminal_id();
+    let Some(pair) = owners(marker.as_deref()) else {
+        return Ok(());
+    };
+    // 首条消息可能超时或未收到，补丁开始时仍可独立登记会话、保存修改前快照。
+    // 只有结束事件时不能补造修改前的内容。
+    let can_start = event["hook_event_name"] != "PostToolUse";
+    if can_start {
         event["_timelineOwners"] = json!(pair);
-        if !listening(&dir)? {
-            // Windows 创建子进程时，即使指定了空标准流，也可能复制原来的可继承
-            // 管道句柄。先清除继承位，避免 Codex 等到采集器退出才读到 EOF。
-            for handle in [
-                std::io::stdin().as_raw_handle(),
-                std::io::stdout().as_raw_handle(),
-                std::io::stderr().as_raw_handle(),
-            ] {
-                if !handle.is_null() && handle != INVALID_HANDLE_VALUE {
-                    // SAFETY: 仅修改当前短生命周期 Hook 自己的标准句柄，不关闭句柄。
-                    unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0) };
-                }
-            }
-            Command::new(env::current_exe()?)
-                .arg("terminal")
-                .current_dir(&root)
-                .creation_flags(CREATE_NO_WINDOW)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()?;
-        }
-    } else if !dir.join("endpoint.json").is_file() {
+    }
+    let starting = !listening(&dir)?;
+    if starting && !can_start {
+        trace(&dir, &event, "receiver-missing", started);
         return Ok(());
     }
-    pipe::forward(&dir, &serde_json::to_vec(&event)?, prompt)
+    if starting {
+        fs::create_dir_all(&dir)?;
+        trace(&dir, &event, "starting", started);
+        launch(&root)?;
+    }
+    let result = pipe::forward(&dir, &serde_json::to_vec(&event)?, starting);
+    let stage = match (&result, starting) {
+        (Ok(()), true) => "started",
+        (Ok(()), false) => "delivered",
+        (Err(_), _) => "delivery-failed",
+    };
+    trace(&dir, &event, stage, started);
+    result
 }
 
 pub fn run() -> Result<()> {
     let root = env::current_dir()?.canonicalize()?;
-    if terminal_id().is_none() || enabled_root(&root)?.as_ref() != Some(&root) {
+    if owners(terminal_id().as_deref()).is_none() || enabled_root(&root)?.as_ref() != Some(&root) {
         return Ok(());
     }
     let dir = workspace(&root)?;
@@ -190,7 +243,7 @@ impl Sessions {
 
     pub fn accept(&mut self, event: &Value) -> Result<bool> {
         let id = event["session_id"].as_str().context("缺少会话标识")?;
-        if event["hook_event_name"] != "UserPromptSubmit" {
+        if event["hook_event_name"] == "PostToolUse" {
             return Ok(self.clients.contains_key(id));
         }
         let pair: Pair = serde_json::from_value(event["_timelineOwners"].clone())?;

@@ -6,7 +6,7 @@ mod retention;
 mod terminal;
 mod ui;
 
-use anyhow::{ensure, Context, Result};
+use anyhow::{Context, Result};
 use serde_json::Value;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read};
@@ -65,12 +65,12 @@ fn last_window_releases_project() -> Result<()> {
 }
 
 fn hook() -> Result<()> {
-    let mut body = Vec::new();
-    io::stdin()
-        .take(pipe::MAX_INPUT as u64 + 1)
-        .read_to_end(&mut body)?;
-    ensure!(body.len() <= pipe::MAX_INPUT, "Hook 输入过大");
-    let event: Value = serde_json::from_slice(&body)?;
+    // 每次 Hook 只接收一个 JSON 对象。读到对象末尾即可处理，不等待调用方关掉 stdin。
+    let input = io::BufReader::new(io::stdin().lock().take(pipe::MAX_INPUT as u64));
+    let event = serde_json::Deserializer::from_reader(input)
+        .into_iter::<Value>()
+        .next()
+        .context("缺少 Hook 数据")??;
     // 旧 Codex 会话可能还持有升级前的宽匹配配置，直接跳过无关事件。
     if !capture::accepts(&event) {
         return Ok(());
@@ -90,7 +90,7 @@ fn hook() -> Result<()> {
         if config::blocked(&cwd, &exclusions) {
             return Ok(());
         }
-        return pipe::forward(&dir, &body, false);
+        return pipe::forward(&dir, &serde_json::to_vec(&event)?, false);
     }
     terminal::dispatch(&cwd, event)
 }

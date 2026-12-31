@@ -25,7 +25,17 @@ fn send(home: &Path, session: &str, kind: &str, tool: &str) {
         "cwd":home.join("demo"),
         "tool_input":{"command":format!("*** Begin Patch\n*** Add File: {session}.txt\n*** End Patch")}
     });
-    write!(child.stdin.take().unwrap(), "{event}").unwrap();
+    let mut input = child.stdin.take().unwrap();
+    write!(input, "{event}").unwrap();
+    if session == "no-prompt" {
+        // 模拟外层命令解释器写完一个 JSON 后，仍保留 stdin 的写端。
+        let start = Instant::now();
+        while child.try_wait().unwrap().is_none() {
+            assert!(start.elapsed() < Duration::from_secs(5), "waiting for stdin EOF");
+            sleep(Duration::from_millis(10));
+        }
+    }
+    drop(input);
     println!("sent {session} {kind}");
     let out = child.wait_with_output().unwrap();
     println!("completed {session} {kind}");
@@ -42,6 +52,9 @@ fn fixture(home: &Path, program: &str, session: &str) -> Command {
         .env("TIMELINE_TEST_SESSION", session)
         .env("USERNAME", "timeline-test")
         .env("WINC_TERMINAL", r"\\.\pipe\winc-timeline-test-app");
+    if session == "no-prompt" || session == "no-marker" {
+        cmd.env_remove("WINC_TERMINAL");
+    }
     cmd
 }
 
@@ -52,14 +65,21 @@ fn terminal_process() {
     };
     let exe = env::current_exe().unwrap();
     let home = exe.parent().unwrap();
-    if exe.ends_with("winc.exe") {
-        let status = fixture(home, "codex.exe", &session).status().unwrap();
+    if exe.ends_with("winc.exe") || exe.ends_with("winc-pty.exe") {
+        let next = if exe.ends_with("winc.exe") && session == "no-prompt" {
+            "winc-pty.exe"
+        } else {
+            "codex.exe"
+        };
+        let status = fixture(home, next, &session).status().unwrap();
         assert!(status.success());
         return;
     }
     assert!(exe.ends_with("codex.exe"));
     let start = Instant::now();
-    send(home, &session, "UserPromptSubmit", "apply_patch");
+    if session != "no-prompt" {
+        send(home, &session, "UserPromptSubmit", "apply_patch");
+    }
     let prompt = start.elapsed();
     let start = Instant::now();
     send(home, &session, "PreToolUse", "apply_patch");
@@ -85,7 +105,7 @@ fn wait_for(mut check: impl FnMut() -> bool) {
 fn setup(home: &Path) -> PathBuf {
     let root = home.join("demo");
     fs::create_dir(&root).unwrap();
-    for exe in ["winc.exe", "codex.exe"] {
+    for exe in ["winc.exe", "winc-pty.exe", "codex.exe"] {
         fs::copy(env::current_exe().unwrap(), home.join(exe)).unwrap();
     }
     let base = home.join("AppData/Local/edit-timeline-winc");
@@ -149,6 +169,22 @@ fn automatic_capture_shares_one_receiver_and_releases_it() {
 }
 
 #[test]
+fn first_patch_can_start_capture_without_prompt_or_terminal_variable() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    let dir = setup(home);
+    let mut window = launch(home, "no-prompt");
+    let db = rusqlite::Connection::open(dir.join("history.sqlite")).unwrap();
+    let changes: String = db.query_row("SELECT files FROM turns", [], |row| row.get(0)).unwrap();
+    assert!(changes.contains("no-prompt.txt"));
+    assert!(!dir.join("hook-prompt.log").exists());
+    assert!(fs::read_to_string(dir.join("hook-pre.log")).unwrap().contains("started"));
+    drop(window.stdin.take());
+    assert!(window.wait().unwrap().success());
+    wait_for(|| !dir.join("endpoint.json").exists());
+}
+
+#[test]
 fn marker_alone_exclusion_and_disabled_capture_never_start_a_receiver() {
     let temp = tempfile::tempdir().unwrap();
     let home = temp.path();
@@ -159,6 +195,11 @@ fn marker_alone_exclusion_and_disabled_capture_never_start_a_receiver() {
         .status()
         .unwrap();
     assert!(status.success());
+    assert!(!dir.exists());
+    // 只有一个同名编辑器祖先进程，缺少终端进程和环境标记时仍应拒绝。
+    let mut invalid = launch(home, "no-marker");
+    drop(invalid.stdin.take());
+    assert!(invalid.wait().unwrap().success());
     assert!(!dir.exists());
     fs::create_dir(base.join("excluded")).unwrap();
     let marker = base.join("excluded").join(dir.file_name().unwrap());
