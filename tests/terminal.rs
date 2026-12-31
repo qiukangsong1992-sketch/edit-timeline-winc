@@ -28,7 +28,8 @@ fn send(home: &Path, session: &str, kind: &str, tool: &str) {
     let out = child.wait_with_output().unwrap();
     assert!(
         out.status.success() && out.stderr.is_empty(),
-        "{}", String::from_utf8_lossy(&out.stderr)
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
     );
 }
 
@@ -61,13 +62,16 @@ fn terminal_process() {
     send(home, &session, "PreToolUse", "apply_patch");
     fs::write(home.join("demo").join(format!("{session}.txt")), "test").unwrap();
     send(home, &session, "PostToolUse", "apply_patch");
-    println!("session={session} prompt={prompt:?} patch={:?}", start.elapsed());
+    println!(
+        "session={session} prompt={prompt:?} patch={:?}",
+        start.elapsed()
+    );
     fs::write(home.join(format!("{session}.ready")), b"done").unwrap();
     let mut line = String::new();
     io::stdin().lock().read_line(&mut line).unwrap();
 }
 
-fn wait_for(check: impl Fn() -> bool) {
+fn wait_for(mut check: impl FnMut() -> bool) {
     let start = Instant::now();
     while !check() {
         assert!(start.elapsed() < Duration::from_secs(12), "timeout");
@@ -84,7 +88,11 @@ fn setup(home: &Path) -> PathBuf {
     let base = home.join("AppData/Local/edit-timeline-winc");
     fs::create_dir_all(base.join("global")).unwrap();
     fs::write(base.join("global/enabled"), b"1").unwrap();
-    let path = root.canonicalize().unwrap().to_string_lossy().to_lowercase();
+    let path = root
+        .canonicalize()
+        .unwrap()
+        .to_string_lossy()
+        .to_lowercase();
     base.join(blake3::hash(path.as_bytes()).to_hex().as_str())
 }
 
@@ -112,7 +120,10 @@ fn automatic_capture_shares_one_receiver_and_releases_it() {
     assert_eq!(fs::read(&endpoint).unwrap(), address);
     let db = rusqlite::Connection::open(dir.join("history.sqlite")).unwrap();
     let count = |prompt: &str| -> i64 {
-        db.query_row("SELECT count(*) FROM turns WHERE prompt=?", [prompt], |r| r.get(0)).unwrap()
+        db.query_row("SELECT count(*) FROM turns WHERE prompt=?", [prompt], |r| {
+            r.get(0)
+        })
+        .unwrap()
     };
     assert_eq!(count("one"), 1);
     assert_eq!(count("two"), 1);
@@ -135,7 +146,9 @@ fn marker_alone_exclusion_and_disabled_capture_never_start_a_receiver() {
     let dir = setup(home);
     let base = dir.parent().unwrap();
     let status = fixture(home, "codex.exe", "no-editor")
-        .stdin(Stdio::null()).status().unwrap();
+        .stdin(Stdio::null())
+        .status()
+        .unwrap();
     assert!(status.success());
     assert!(!dir.exists());
     fs::create_dir(base.join("excluded")).unwrap();

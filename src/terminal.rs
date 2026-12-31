@@ -96,7 +96,10 @@ fn enabled_root(cwd: &Path) -> Result<Option<PathBuf>> {
             return Ok(Some(root.to_owned()));
         }
     }
-    Ok(config::global_dir()?.join("enabled").is_file().then(|| cwd.to_owned()))
+    Ok(config::global_dir()?
+        .join("enabled")
+        .is_file()
+        .then(|| cwd.to_owned()))
 }
 
 pub fn listening(dir: &Path) -> Result<bool> {
@@ -167,7 +170,11 @@ pub struct Sessions {
 impl Sessions {
     pub fn new() -> Self {
         let (send, closed) = mpsc::unbounded_channel();
-        Self { clients: HashMap::new(), send, closed }
+        Self {
+            clients: HashMap::new(),
+            send,
+            closed,
+        }
     }
 
     pub fn accept(&mut self, event: &Value) -> Result<bool> {

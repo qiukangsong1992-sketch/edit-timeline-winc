@@ -73,7 +73,9 @@ pub fn forward(dir: &Path, data: &[u8], starting: bool) -> Result<()> {
                 // 主窗口刚关闭或前一次扫描尚未完成，给接管窗口留出时间。
                 attempts += 1;
                 if attempts > 80
-                    || (!starting && !crate::project_open(dir)? && !crate::terminal::listening(dir)?)
+                    || (!starting
+                        && !crate::project_open(dir)?
+                        && !crate::terminal::listening(dir)?)
                 {
                     return Ok(());
                 }
