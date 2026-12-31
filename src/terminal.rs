@@ -11,7 +11,7 @@ use std::{
         io::{AsRawHandle, FromRawHandle, OwnedHandle},
     },
     path::{Path, PathBuf},
-    ptr::{null, null_mut},
+    ptr::null,
     thread,
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
@@ -128,7 +128,11 @@ pub fn listening(dir: &Path) -> Result<bool> {
 fn launch(root: &Path) -> Result<()> {
     // 只清理 stdin/stdout/stderr 不足以处理外层 shell 复制的管道句柄。
     // 创建接收器时关闭全部句柄继承，避免 Hook 结束后 Codex 仍等不到 EOF。
-    let exe: Vec<u16> = env::current_exe()?.as_os_str().encode_wide().chain([0]).collect();
+    let exe: Vec<u16> = env::current_exe()?
+        .as_os_str()
+        .encode_wide()
+        .chain([0])
+        .collect();
     let cwd: Vec<u16> = root.as_os_str().encode_wide().chain([0]).collect();
     let mut args: Vec<u16> = "edit-timeline-winc.exe terminal\0".encode_utf16().collect();
     // SAFETY: 初始化 Win32 输入及输出结构，路径以零结束，命令行使用可写缓冲区。
@@ -168,8 +172,14 @@ pub fn trace(dir: &Path, event: &Value, stage: &str, started: Instant) {
         Some("PostToolUse") => "post",
         _ => return,
     };
-    let stamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
-    let line = format!("{} {stage} {}ms\n", stamp.as_secs(), started.elapsed().as_millis());
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    let line = format!(
+        "{} {stage} {}ms\n",
+        stamp.as_secs(),
+        started.elapsed().as_millis()
+    );
     let _ = fs::write(dir.join(format!("hook-{kind}.log")), line);
 }
 

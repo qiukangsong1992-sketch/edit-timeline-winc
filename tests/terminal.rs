@@ -31,7 +31,10 @@ fn send(home: &Path, session: &str, kind: &str, tool: &str) {
         // 模拟外层命令解释器写完一个 JSON 后，仍保留 stdin 的写端。
         let start = Instant::now();
         while child.try_wait().unwrap().is_none() {
-            assert!(start.elapsed() < Duration::from_secs(5), "waiting for stdin EOF");
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "waiting for stdin EOF"
+            );
             sleep(Duration::from_millis(10));
         }
     }
@@ -175,10 +178,14 @@ fn first_patch_can_start_capture_without_prompt_or_terminal_variable() {
     let dir = setup(home);
     let mut window = launch(home, "no-prompt");
     let db = rusqlite::Connection::open(dir.join("history.sqlite")).unwrap();
-    let changes: String = db.query_row("SELECT files FROM turns", [], |row| row.get(0)).unwrap();
+    let changes: String = db
+        .query_row("SELECT files FROM turns", [], |row| row.get(0))
+        .unwrap();
     assert!(changes.contains("no-prompt.txt"));
     assert!(!dir.join("hook-prompt.log").exists());
-    assert!(fs::read_to_string(dir.join("hook-pre.log")).unwrap().contains("started"));
+    assert!(fs::read_to_string(dir.join("hook-pre.log"))
+        .unwrap()
+        .contains("started"));
     drop(window.stdin.take());
     assert!(window.wait().unwrap().success());
     wait_for(|| !dir.join("endpoint.json").exists());
