@@ -4,8 +4,8 @@
   "type": "code",
   "id": "karson1992.edit-timeline",
   "name": "edit-timeline-codex",
-  "description": "按 Codex 回合查看差异、恢复文件或撤销恢复。每次打开项目后，请先点一次时间线开始记录。",
-  "version": "0.1.3",
+  "description": "终端自动采集测试版。在 Winc 内置终端使用 Codex 时，发送消息即可开始记录。桌面端请先打开时间线。",
+  "version": "0.1.4-beta.1",
   "license": "MIT",
   "winc": ">=0.4.0",
   "categories": [
@@ -18,23 +18,11 @@
     "file",
     {
       "kind": "process",
-      "command": "${plugin:dir}/.winc-bin/edit-timeline-winc.exe"
+      "command": "${plugin:dir}/bin/edit-timeline-winc.exe"
     }
   ],
   "main": {
-    "command": "${plugin:dir}/.winc-bin/edit-timeline-winc.exe",
-    "binaries": {
-      "windows-arm64": {
-        "url": "https://github.com/qiukangsong1992-sketch/edit-timeline-winc/releases/download/v0.1.3/timeline-windows-arm64.zip",
-        "sha256": "65452f77cd7a232be3a00dc7c24e830ba5a3ad9ed479aaecb14c2a5c2ccba315",
-        "size": 1406709
-      },
-      "windows-x64": {
-        "url": "https://github.com/qiukangsong1992-sketch/edit-timeline-winc/releases/download/v0.1.3/timeline-windows-x64.zip",
-        "sha256": "a4145bbf8f7c2276e243f123c8bddb45f28417752582ed623fed8147252d6f20",
-        "size": 1519761
-      }
-    }
+    "command": "${plugin:dir}/bin/edit-timeline-winc.exe"
   },
   "contributes": {
     "pages": [

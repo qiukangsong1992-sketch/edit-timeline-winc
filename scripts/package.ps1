@@ -32,7 +32,9 @@ foreach ($platform in ($programs.Keys | Sort-Object)) {
     }
 }
 $manifest | ConvertTo-Json -Depth 15 | Set-Content release/plugin.json -Encoding utf8NoBOM
-Copy-Item release/plugin.json plugins/timeline/plugin.json
+if ($version -notlike '*-beta.*') {
+    Copy-Item release/plugin.json plugins/timeline/plugin.json
+}
 $uri = 'https://github.com/DEEIX-AI/Winc/releases/download/v0.4.0/Winc-0.4.0-windows-x64-portable.zip'
 Invoke-WebRequest $uri -OutFile target/winc.zip
 if ((Get-FileHash target/winc.zip).Hash -ne '04b994681547079e4b1af0cb527ea6e828e75900c58a777a395e724e471e2ada') {
@@ -40,6 +42,18 @@ if ((Get-FileHash target/winc.zip).Hash -ne '04b994681547079e4b1af0cb527ea6e828e
 }
 Expand-Archive target/winc.zip target/winc -Force
 $winc = (Get-ChildItem target/winc -Recurse -File -Filter winc.exe | Select-Object -First 1).FullName
+if ($version -like '*-beta.*') {
+    # 测试包直接内置程序，无需推送 Release 或修改市场注册表。
+    New-Item plugins/timeline/bin -ItemType Directory -Force | Out-Null
+    foreach ($platform in $programs.Keys) {
+        Copy-Item -LiteralPath $programs[$platform] -Destination plugins/timeline/bin -Force
+        & $winc plugin check plugins/timeline | Out-Host
+        if ($LASTEXITCODE) { throw '测试包校验失败' }
+        & $winc plugin pack plugins/timeline -o "release/edit-timeline-codex-$version-$platform.zip" | Out-Host
+        if ($LASTEXITCODE) { throw '测试包打包失败' }
+    }
+    return
+}
 & $winc plugin check plugins/timeline | Out-Host
 if ($LASTEXITCODE) { throw 'Winc 校验失败' }
 & $winc plugin pack plugins/timeline -o "release/edit-timeline-winc-$version.zip" | Out-Host

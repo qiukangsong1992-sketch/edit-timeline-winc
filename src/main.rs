@@ -3,6 +3,7 @@ mod config;
 mod history;
 mod pipe;
 mod retention;
+mod terminal;
 mod ui;
 
 use anyhow::{ensure, Context, Result};
@@ -76,7 +77,7 @@ fn hook() -> Result<()> {
     }
     let cwd = Path::new(event["cwd"].as_str().context("缺少 cwd")?).canonicalize()?;
 
-    // 先确认当前项目有活跃窗口，关闭 Winc 后不打开历史库，也不采集提示词或文件。
+    // 已打开的时间线仍可接收桌面端和外部终端的事件，不要求它们来自 Winc。
     for root in cwd.ancestors() {
         let dir = workspace(root)?;
         if !project_open(&dir)? {
@@ -89,12 +90,15 @@ fn hook() -> Result<()> {
         if config::blocked(&cwd, &exclusions) {
             return Ok(());
         }
-        return pipe::forward(&dir, &body);
+        return pipe::forward(&dir, &body, false);
     }
-    Ok(())
+    terminal::dispatch(&cwd, event)
 }
 
 fn main() -> Result<()> {
+    if std::env::args().nth(1).as_deref() == Some("terminal") {
+        return terminal::run();
+    }
     if std::env::args().nth(1).as_deref() == Some("hook") {
         // 记录失败不能阻止 Codex 的编辑。标准输出留给 Hook 协议。
         if let Err(error) = hook() {

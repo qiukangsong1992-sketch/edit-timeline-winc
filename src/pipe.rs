@@ -53,7 +53,7 @@ impl Endpoint {
 }
 
 // Hook 只向当前用户目录登记的本机管道发送数据，双方核对本次启动的随机凭据。
-pub fn forward(dir: &Path, data: &[u8]) -> Result<()> {
+pub fn forward(dir: &Path, data: &[u8], starting: bool) -> Result<()> {
     let runtime = Builder::new_current_thread().enable_all().build()?;
     runtime.block_on(async {
         timeout(Duration::from_secs(12), async {
@@ -72,7 +72,9 @@ pub fn forward(dir: &Path, data: &[u8]) -> Result<()> {
                 }
                 // 主窗口刚关闭或前一次扫描尚未完成，给接管窗口留出时间。
                 attempts += 1;
-                if attempts > 80 || !crate::project_open(dir)? {
+                if attempts > 80
+                    || (!starting && !crate::project_open(dir)? && !crate::terminal::listening(dir)?)
+                {
                     return Ok(());
                 }
                 sleep(Duration::from_millis(30)).await;
@@ -139,21 +141,28 @@ impl Drop for Registration {
     }
 }
 
+pub async fn listen_terminal(root: PathBuf, dir: PathBuf) -> Result<()> {
+    listen(root, dir, Arc::new(AtomicBool::new(false)), None).await
+}
+
 async fn listen(
     root: PathBuf,
     dir: PathBuf,
     stopped: Arc<AtomicBool>,
-    ready: mpsc::Sender<Result<()>>,
+    ready: Option<mpsc::Sender<Result<()>>>,
 ) -> Result<()> {
     let owner = File::options()
         .create(true)
         .truncate(false)
         .write(true)
         .open(dir.join("pipe.lock"))?;
-    let mut ready = Some(ready);
+    let automatic = ready.is_none();
+    let mut ready = ready;
     loop {
         match owner.try_lock() {
             Ok(()) => break,
+            // 首条消息并发到达时，只允许一个自动采集器持有项目的管道。
+            Err(TryLockError::WouldBlock) if automatic => return Ok(()),
             Err(TryLockError::WouldBlock) => {
                 if let Some(sender) = ready.take() {
                     let _ = sender.send(Ok(()));
@@ -168,6 +177,7 @@ async fn listen(
     let mut db = history::open(&dir)?;
     let mut collector = Collector::default();
     collector.stopped = stopped;
+    let mut sessions = crate::terminal::Sessions::new();
     let ep = Endpoint::new()?;
     let mut pipe = ServerOptions::new()
         .first_pipe_instance(true)
@@ -186,13 +196,25 @@ async fn listen(
     loop {
         tokio::select! {
             connected = pipe.connect() => connected?,
+            done = sessions.finished(), if automatic => {
+                if done {
+                    return Ok(());
+                }
+                continue;
+            },
             _ = sleep(Duration::from_secs(60)), if collector.has_cached_data() => {
                 collector.expire(&db)?;
                 continue;
             }
         }
         if let Ok(Ok(event)) = timeout(Duration::from_secs(2), receive(&mut pipe, &ep)).await {
-            let result = handle(&mut collector, &mut db, &root, &dir, &event);
+            let result = (|| {
+                // 界面打开后可继续接收桌面端事件。仅自动运行时只认已登记的终端会话。
+                if automatic && !crate::project_open(&dir)? && !sessions.accept(&event)? {
+                    return Ok(());
+                }
+                handle(&mut collector, &mut db, &root, &dir, &event)
+            })();
             if let Err(e) = &result {
                 eprintln!("edit-timeline-codex · {e:#}");
             }
@@ -226,7 +248,7 @@ impl Receiver {
             runtime.block_on(async {
                 tokio::select! {
                     _ = exit => {},
-                    result = listen(root,dir,flag,send.clone()) => {
+                    result = listen(root,dir,flag,Some(send.clone())) => {
                         if let Err(error) = result {
                             eprintln!("edit-timeline-codex · 接收端已停止 · {error:#}");
                             let _ = send.send(Err(error));
