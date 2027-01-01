@@ -184,9 +184,7 @@ impl Router {
                 }
                 return Err(error);
             }
-            thread::sleep(
-                Duration::from_millis(8).min(deadline.remaining()),
-            );
+            thread::sleep(Duration::from_millis(8).min(deadline.remaining()));
         }
     }
 }
@@ -415,8 +413,12 @@ async fn listen(
             }
             connected = pipe.connect() => connected?,
         }
-        if let Ok(Ok((event, deadline))) = timeout(Duration::from_secs(2), receive(&mut pipe, &ep)).await {
-            let result = hub.handle(&event, deadline).and_then(|_| journal.save(&hub.projects));
+        if let Ok(Ok((event, deadline))) =
+            timeout(Duration::from_secs(2), receive(&mut pipe, &ep)).await
+        {
+            let result = hub
+                .handle(&event, deadline)
+                .and_then(|_| journal.save(&hub.projects));
             if let Err(e) = &result {
                 eprintln!("edit-timeline-codex · {e:#}");
             }
@@ -440,12 +442,18 @@ impl Receiver {
         deadline.check()?;
         let (reply, result) = mpsc::channel();
         self.sender
-            .send(Request { event, deadline, reply })
+            .send(Request {
+                event,
+                deadline,
+                reply,
+            })
             .map_err(|_| io::Error::from(ErrorKind::BrokenPipe))?;
-        result.recv_timeout(deadline.remaining()).map_err(|err| match err {
-            mpsc::RecvTimeoutError::Timeout => io::Error::from(ErrorKind::TimedOut),
-            mpsc::RecvTimeoutError::Disconnected => io::Error::from(ErrorKind::BrokenPipe),
-        })?
+        result
+            .recv_timeout(deadline.remaining())
+            .map_err(|err| match err {
+                mpsc::RecvTimeoutError::Timeout => io::Error::from(ErrorKind::TimedOut),
+                mpsc::RecvTimeoutError::Disconnected => io::Error::from(ErrorKind::BrokenPipe),
+            })?
     }
 
     fn start(
@@ -503,9 +511,14 @@ mod tests {
         });
         let receiver = Receiver { sender, worker };
         let event = json!({"hook_event_name":"PreToolUse","tool_name":"apply_patch"});
-        let err = receiver.submit(event, Deadline::with_work_ms(150)).unwrap_err();
+        let err = receiver
+            .submit(event, Deadline::with_work_ms(150))
+            .unwrap_err();
         receiver.worker.join().unwrap();
-        assert_eq!(err.downcast_ref::<io::Error>().unwrap().kind(), ErrorKind::TimedOut);
+        assert_eq!(
+            err.downcast_ref::<io::Error>().unwrap().kind(),
+            ErrorKind::TimedOut
+        );
     }
 
     #[test]

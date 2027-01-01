@@ -444,19 +444,21 @@ impl Collector {
                 let Some(selected) = targets(event, root, cwd) else {
                     return Ok(false);
                 };
-                read_targets(self, root, &selected, &Index::new(), exclusions, deadline).and_then(|before| {
-                    deadline.check()?;
-                    self.pending.insert(
-                        tool,
-                        Pending {
-                            created: SystemTime::now(),
-                            before,
-                            selected,
-                            exclusions: exclusions.clone(),
-                        },
-                    );
-                    Ok(false)
-                })
+                read_targets(self, root, &selected, &Index::new(), exclusions, deadline).and_then(
+                    |before| {
+                        deadline.check()?;
+                        self.pending.insert(
+                            tool,
+                            Pending {
+                                created: SystemTime::now(),
+                                before,
+                                selected,
+                                exclusions: exclusions.clone(),
+                            },
+                        );
+                        Ok(false)
+                    },
+                )
             }
             Some("PostToolUse") => self.finish(db, root, &id, &tool, exclusions, limits, deadline),
             _ => Ok(false),
@@ -570,23 +572,60 @@ mod tests {
         fs::write(root.join("a.txt"), "original")?;
         fs::write(root.join("b.txt"), "original")?;
         collector.after_read = Some(pause_on_last_file);
-        let error = collector.record(&mut db, root, root, &event, &exclusions, limits, Deadline::with_work_ms(180)).unwrap_err();
-        assert_eq!(error.downcast_ref::<std::io::Error>().unwrap().kind(), std::io::ErrorKind::TimedOut);
+        let error = collector
+            .record(
+                &mut db,
+                root,
+                root,
+                &event,
+                &exclusions,
+                limits,
+                Deadline::with_work_ms(180),
+            )
+            .unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<std::io::Error>().unwrap().kind(),
+            std::io::ErrorKind::TimedOut
+        );
         assert!(collector.pending.is_empty() && collector.bodies.is_empty());
         assert_eq!(collector.bytes, 0);
 
         collector.after_read = None;
         fs::write(root.join("a.txt"), "changed after timeout")?;
         event["hook_event_name"] = json!("PostToolUse");
-        assert!(!collector.record(&mut db, root, root, &event, &exclusions, limits, Deadline::start())?);
+        assert!(!collector.record(
+            &mut db,
+            root,
+            root,
+            &event,
+            &exclusions,
+            limits,
+            Deadline::start()
+        )?);
         assert_eq!(history::count(&db)?, 0);
 
         event["tool_use_id"] = json!("fresh");
         event["hook_event_name"] = json!("PreToolUse");
-        collector.record(&mut db, root, root, &event, &exclusions, limits, Deadline::start())?;
+        collector.record(
+            &mut db,
+            root,
+            root,
+            &event,
+            &exclusions,
+            limits,
+            Deadline::start(),
+        )?;
         fs::write(root.join("a.txt"), "new")?;
         event["hook_event_name"] = json!("PostToolUse");
-        assert!(collector.record(&mut db, root, root, &event, &exclusions, limits, Deadline::start())?);
+        assert!(collector.record(
+            &mut db,
+            root,
+            root,
+            &event,
+            &exclusions,
+            limits,
+            Deadline::start()
+        )?);
         let rows = history::list(&db)?;
         assert_eq!(rows.len(), 1);
         let change = &rows[0].files["a.txt"];
@@ -609,7 +648,15 @@ mod tests {
             event["tool_use_id"] = json!(test);
             collector.after_read = None;
             fs::write(root.join("a.txt"), "before")?;
-            collector.record(&mut db, root, root, &event, &exclusions, limits, Deadline::start())?;
+            collector.record(
+                &mut db,
+                root,
+                root,
+                &event,
+                &exclusions,
+                limits,
+                Deadline::start(),
+            )?;
             fs::write(root.join("a.txt"), "after")?;
             event["hook_event_name"] = json!("PostToolUse");
             let holder = if test == "lock" {
@@ -624,12 +671,30 @@ mod tests {
                 collector.after_read = Some(pause_on_last_file);
                 None
             };
-            let err = collector.record(&mut db, root, root, &event, &exclusions, limits, Deadline::with_work_ms(180)).unwrap_err();
-            if let Some(thread) = holder { thread.join().unwrap(); }
-            assert_eq!(err.downcast_ref::<std::io::Error>().unwrap().kind(), std::io::ErrorKind::TimedOut);
+            let err = collector
+                .record(
+                    &mut db,
+                    root,
+                    root,
+                    &event,
+                    &exclusions,
+                    limits,
+                    Deadline::with_work_ms(180),
+                )
+                .unwrap_err();
+            if let Some(thread) = holder {
+                thread.join().unwrap();
+            }
+            assert_eq!(
+                err.downcast_ref::<std::io::Error>().unwrap().kind(),
+                std::io::ErrorKind::TimedOut
+            );
             assert!(collector.pending.is_empty());
             assert_eq!(history::count(&db)?, 0);
-            assert_eq!(db.query_row("SELECT count(*) FROM done", [], |r| r.get::<_, i64>(0))?, 0);
+            assert_eq!(
+                db.query_row("SELECT count(*) FROM done", [], |r| r.get::<_, i64>(0))?,
+                0
+            );
         }
         Ok(())
     }
@@ -675,7 +740,15 @@ mod tests {
         });
         fs::write(root.join("Secrets.JSON"), "before")?;
         fs::write(root.join("id_ecdsa"), "private")?;
-        collector.record(&mut db, &root, &root, &event, &exclusions, limits, Deadline::start())?;
+        collector.record(
+            &mut db,
+            &root,
+            &root,
+            &event,
+            &exclusions,
+            limits,
+            Deadline::start(),
+        )?;
         assert!(collector.bodies.is_empty());
 
         fs::write(root.join("Secrets.JSON"), "after")?;
@@ -684,7 +757,15 @@ mod tests {
         fs::write(root.join("cert.p12"), "certificate")?;
         fs::write(root.join("secrets.example.json"), "example")?;
         event["hook_event_name"] = json!("PostToolUse");
-        assert!(collector.record(&mut db, &root, &root, &event, &exclusions, limits, Deadline::start())?);
+        assert!(collector.record(
+            &mut db,
+            &root,
+            &root,
+            &event,
+            &exclusions,
+            limits,
+            Deadline::start()
+        )?);
         let turns = history::list(&db)?;
         assert_eq!(turns[0].files.len(), 1);
         assert!(turns[0].files.contains_key("secrets.example.json"));
@@ -724,14 +805,30 @@ mod tests {
         });
         fs::write(root.join("removed"), "old")?;
         fs::write(root.join("edited"), "original")?;
-        collector.record(&mut db, &root, &root, &event, &Exclusions::new(), limits, Deadline::start())?;
+        collector.record(
+            &mut db,
+            &root,
+            &root,
+            &event,
+            &Exclusions::new(),
+            limits,
+            Deadline::start(),
+        )?;
         history::cleanup(&db, limits)?;
         fs::remove_file(root.join("removed"))?;
         fs::write(root.join("added"), "new")?;
         fs::write(root.join("edited"), "tool")?;
         fs::write(root.join(".env"), "ignored")?;
         event["hook_event_name"] = json!("PostToolUse");
-        collector.record(&mut db, &root, &root, &event, &Exclusions::new(), limits, Deadline::start())?;
+        collector.record(
+            &mut db,
+            &root,
+            &root,
+            &event,
+            &Exclusions::new(),
+            limits,
+            Deadline::start(),
+        )?;
         let turns = history::list(&db)?;
         assert_eq!(turns[0].files.len(), 3);
         fs::write(root.join("edited"), "manual")?;
@@ -768,9 +865,25 @@ mod tests {
             "tool_use_id":"call1","tool_name":"apply_patch",
             "tool_input":{"command":"*** Begin Patch\n*** Update File: one.txt\n*** Update File: two.txt\n*** End Patch"}
         });
-        cache.record(&mut db, &root, &root, &event, &excluded, limits, Deadline::start())?;
+        cache.record(
+            &mut db,
+            &root,
+            &root,
+            &event,
+            &excluded,
+            limits,
+            Deadline::start(),
+        )?;
         event["tool_use_id"] = json!("call2");
-        cache.record(&mut db, &root, &root, &event, &excluded, limits, Deadline::start())?;
+        cache.record(
+            &mut db,
+            &root,
+            &root,
+            &event,
+            &excluded,
+            limits,
+            Deadline::start(),
+        )?;
         assert_eq!(cache.pending.len(), 2);
         assert_eq!(cache.bodies.len(), 1);
         assert!(cache.bytes > 0);
@@ -781,11 +894,27 @@ mod tests {
         assert!(!cache.has_cached_data());
         assert_eq!(cache.bytes, 0);
 
-        cache.record(&mut db, &root, &root, &event, &excluded, limits, Deadline::start())?;
+        cache.record(
+            &mut db,
+            &root,
+            &root,
+            &event,
+            &excluded,
+            limits,
+            Deadline::start(),
+        )?;
         crate::retention::clear(tmp.path(), &dir, crate::retention::Scope::Current)?;
         fs::write(root.join("one.txt"), "changed after clear")?;
         event["hook_event_name"] = json!("PostToolUse");
-        assert!(!cache.record(&mut db, &root, &root, &event, &excluded, limits, Deadline::start())?);
+        assert!(!cache.record(
+            &mut db,
+            &root,
+            &root,
+            &event,
+            &excluded,
+            limits,
+            Deadline::start()
+        )?);
         assert_eq!(cache.bytes, 0);
         assert_eq!(history::count(&db)?, 0);
         Ok(())
@@ -808,7 +937,15 @@ mod tests {
         for tool in ["Bash", "exec_command", "mcp__tool", "apply_patch_extra"] {
             event["tool_name"] = json!(tool);
             assert!(!accepts(&event));
-            cache.record(&mut db, &root, &root, &event, &excluded, limits, Deadline::start())?;
+            cache.record(
+                &mut db,
+                &root,
+                &root,
+                &event,
+                &excluded,
+                limits,
+                Deadline::start(),
+            )?;
         }
         event["tool_name"] = json!("apply_patch");
         for cmd in [
@@ -818,7 +955,15 @@ mod tests {
             "*** Begin Patch\n*** End Patch",
         ] {
             event["tool_input"]["command"] = json!(cmd);
-            cache.record(&mut db, &root, &root, &event, &excluded, limits, Deadline::start())?;
+            cache.record(
+                &mut db,
+                &root,
+                &root,
+                &event,
+                &excluded,
+                limits,
+                Deadline::start(),
+            )?;
         }
         assert!(!cache.has_cached_data());
         assert!(cache.bodies.is_empty());
@@ -841,26 +986,66 @@ mod tests {
             "hook_event_name":"UserPromptSubmit","prompt":"first","session_id":"s","turn_id":"t1","tool_use_id":"1",
             "tool_name":"apply_patch", "tool_input":{"command":"*** Begin Patch\n*** Update File: a.txt\n*** End Patch"}
         });
-        cache.record(&mut db, &root, &root, &event, &excluded, limits, Deadline::start())?;
+        cache.record(
+            &mut db,
+            &root,
+            &root,
+            &event,
+            &excluded,
+            limits,
+            Deadline::start(),
+        )?;
         assert_eq!(
             db.query_row("SELECT count(*) FROM turns", [], |r| r.get::<_, i64>(0))?,
             0
         );
         event["hook_event_name"] = json!("PreToolUse");
-        cache.record(&mut db, &root, &root, &event, &excluded, limits, Deadline::start())?;
+        cache.record(
+            &mut db,
+            &root,
+            &root,
+            &event,
+            &excluded,
+            limits,
+            Deadline::start(),
+        )?;
         fs::write(&file, "new")?;
         event["hook_event_name"] = json!("PostToolUse");
-        cache.record(&mut db, &root, &root, &event, &excluded, limits, Deadline::start())?;
+        cache.record(
+            &mut db,
+            &root,
+            &root,
+            &event,
+            &excluded,
+            limits,
+            Deadline::start(),
+        )?;
         assert_eq!(history::list(&db)?[0].prompt, "first");
         let hash = digest(b"new");
         let cached = cache.bodies[&hash].as_ptr();
 
         event["tool_use_id"] = json!("2");
         event["hook_event_name"] = json!("PreToolUse");
-        cache.record(&mut db, &root, &root, &event, &excluded, limits, Deadline::start())?;
+        cache.record(
+            &mut db,
+            &root,
+            &root,
+            &event,
+            &excluded,
+            limits,
+            Deadline::start(),
+        )?;
         assert_eq!(cache.bodies[&hash].as_ptr(), cached);
         event["hook_event_name"] = json!("PostToolUse");
-        assert!(!cache.record(&mut db, &root, &root, &event, &excluded, limits, Deadline::start())?);
+        assert!(!cache.record(
+            &mut db,
+            &root,
+            &root,
+            &event,
+            &excluded,
+            limits,
+            Deadline::start()
+        )?);
 
         let modified = fs::metadata(&file)?.modified()?;
         fs::write(&file, "alt")?;
@@ -871,10 +1056,26 @@ mod tests {
         event["turn_id"] = json!("t2");
         event["tool_use_id"] = json!("3");
         event["hook_event_name"] = json!("PreToolUse");
-        cache.record(&mut db, &root, &root, &event, &excluded, limits, Deadline::start())?;
+        cache.record(
+            &mut db,
+            &root,
+            &root,
+            &event,
+            &excluded,
+            limits,
+            Deadline::start(),
+        )?;
         fs::write(&file, "end")?;
         event["hook_event_name"] = json!("PostToolUse");
-        cache.record(&mut db, &root, &root, &event, &excluded, limits, Deadline::start())?;
+        cache.record(
+            &mut db,
+            &root,
+            &root,
+            &event,
+            &excluded,
+            limits,
+            Deadline::start(),
+        )?;
         let turns = history::list(&db)?;
         assert_eq!(history::text(&db, &turns[0].files["a.txt"].before)?, "alt");
         for (_, at) in &mut cache.recent {
