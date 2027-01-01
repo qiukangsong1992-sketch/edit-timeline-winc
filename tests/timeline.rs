@@ -62,6 +62,94 @@ fn reply(reader: &mut impl BufRead, target: &str) -> Value {
 }
 
 #[test]
+fn timeline_scrolls_without_page_controls_and_searches_unloaded_turns() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    let root = home.join("project");
+    fs::create_dir(&root).unwrap();
+    let mut child = plugin(home)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    let mut reader = BufReader::new(child.stdout.take().unwrap());
+    let page = json!({"page":"timeline","tab":42});
+    let near = json!({"page":"timeline","tab":42,"nearEnd":true});
+    send(&mut input, "winc/initialize", json!({
+        "workspace":{"path":root},
+        "capabilities":{"events":["winc/scrolled"]}
+    }));
+    send(&mut input, "winc/pageOpened", page.clone());
+    reply(&mut reader, "winc/render");
+
+    let key = root.canonicalize().unwrap().to_string_lossy().to_lowercase();
+    let dir = home.join("AppData/Local/edit-timeline-winc")
+        .join(blake3::hash(key.as_bytes()).to_hex().as_str());
+    let db = rusqlite::Connection::open(dir.join("history.sqlite")).unwrap();
+    let insert = |start, end| {
+        db.execute(
+            "WITH RECURSIVE seq(i) AS (SELECT ?1 UNION ALL SELECT i+1 FROM seq WHERE i < ?2)
+             INSERT INTO turns(id, time, prompt, files)
+             SELECT printf('t%04d',i), 100000-i, printf('任务%04d',i),
+                    json_object(printf('src/File%04d.vue',i),json_object('before',NULL,'after',NULL))
+             FROM seq", [start,end]).unwrap();
+    };
+    let visible = |reader: &mut BufReader<ChildStdout>, first: usize, last: usize| {
+        let result = reply(reader, "winc/render");
+        let text = result.to_string();
+        assert!(!text.contains("下一页") && !text.contains("上一页"));
+        assert!(!text.contains("载入更早记录"));
+        let ids: Vec<_> = result["nodes"].as_array().unwrap().iter()
+            .filter_map(|node| node["children"].as_array())
+            .flatten()
+            .filter_map(|row| row["children"][0]["items"][0]["id"].as_str())
+            .filter(|id| id.starts_with("open:t"))
+            .map(str::to_owned).collect();
+        let expected: Vec<_> = (first..=last).map(|i| format!("open:t{i:04}")).collect();
+        assert_eq!(ids, expected);
+        text
+    };
+    insert(1, 100);
+    send(&mut input, "winc/click", json!({"id":"reload"}));
+    visible(&mut reader, 1, 100);
+    // 已到末尾时不应因宿主重新布局而进入不断刷新的循环。
+    send(&mut input, "winc/scrolled", near.clone());
+    insert(101, 357);
+    send(&mut input, "winc/click", json!({"id":"reload"}));
+    visible(&mut reader, 1, 100);
+    for ignored in [
+        json!({"page":"timeline","tab":42,"nearEnd":false}),
+        json!({"page":"timeline","tab":7,"nearEnd":true}),
+        json!({"page":"settings","tab":42,"nearEnd":true}),
+    ] {
+        send(&mut input, "winc/scrolled", ignored);
+    }
+    send(&mut input, "winc/change", json!({"id":"row:open:t0082","property":"expanded","item":"open:t0082","value":true}));
+    assert!(visible(&mut reader, 1, 100).contains("File0082.vue"));
+    for last in [150, 200, 250, 300] {
+        send(&mut input, "winc/scrolled", near.clone());
+        assert!(visible(&mut reader, 1, last).contains("File0082.vue"));
+    }
+    send(&mut input, "winc/scrolled", near.clone());
+    assert!(visible(&mut reader, 51, 350).contains("载入较新记录"));
+    send(&mut input, "winc/scrolled", near.clone());
+    visible(&mut reader, 101, 357);
+    send(&mut input, "winc/scrolled", near.clone());
+    send(&mut input, "winc/click", json!({"id":"newer"}));
+    assert!(visible(&mut reader, 51, 350).contains("File0082.vue"));
+
+    send(&mut input, "winc/input", json!({"id":"query","value":"FILE0357"}));
+    visible(&mut reader, 357, 357);
+    send(&mut input, "winc/input", json!({"id":"query","value":"任务0"}));
+    visible(&mut reader, 1, 100);
+    send(&mut input, "winc/scrolled", near);
+    visible(&mut reader, 1, 150);
+    send(&mut input, "winc/exit", json!({}));
+    assert!(child.wait().unwrap().success());
+}
+
+#[test]
 fn sidebar_and_hooks() {
     let temp = tempfile::tempdir().unwrap();
     let home = temp.path();

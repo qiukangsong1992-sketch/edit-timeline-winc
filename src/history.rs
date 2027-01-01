@@ -96,19 +96,49 @@ pub fn count(db: &Connection) -> Result<usize> {
     )
 }
 
+#[cfg(test)]
 pub fn list(db: &Connection) -> Result<Vec<Turn>> {
+    list_range(db, "", 0, i64::MAX as usize)
+}
+
+// 普通浏览只解析当前范围。搜索仍匹配完整提示词和解码后的路径，
+// 避免把 JSON 中的转义字符或快照哈希误当成文件名。
+pub fn list_range(db: &Connection, query: &str, start: usize, limit: usize) -> Result<Vec<Turn>> {
+    let key = query.trim().to_lowercase();
+    let (take, offset) = if key.is_empty() {
+        (limit as i64, start as i64)
+    } else {
+        (-1, 0)
+    };
     let mut stmt = db.prepare(
-        "SELECT id,time,prompt,files FROM turns WHERE files!='{}' ORDER BY time DESC,rowid DESC",
+        "SELECT id,time,prompt,files FROM turns WHERE files!='{}'
+         ORDER BY time DESC,rowid DESC LIMIT ?1 OFFSET ?2",
     )?;
-    let mut rows = stmt.query([])?;
+    let mut rows = stmt.query([take, offset])?;
     let mut result = vec![];
+    let mut skipped = 0;
     while let Some(row) = rows.next()? {
-        result.push(Turn {
+        let turn = Turn {
             id: row.get(0)?,
             time: row.get(1)?,
             prompt: row.get(2)?,
             files: serde_json::from_str(row.get_ref(3)?.as_str()?)?,
-        });
+        };
+        if !key.is_empty() {
+            if !turn.prompt.to_lowercase().contains(&key)
+                && !turn.files.keys().any(|path| path.to_lowercase().contains(&key))
+            {
+                continue;
+            }
+            if skipped < start {
+                skipped += 1;
+                continue;
+            }
+        }
+        result.push(turn);
+        if result.len() == limit {
+            break;
+        }
     }
     Ok(result)
 }

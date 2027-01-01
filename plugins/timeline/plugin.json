@@ -4,8 +4,8 @@
   "type": "code",
   "id": "karson1992.edit-timeline",
   "name": "edit-timeline-codex",
-  "description": "按 Codex 对话查看 apply_patch 的文件差异，支持单文件和整回合恢复。从 0.1.3 升级后，请在时间线设置中启用 MCP 并重新信任 Hook。",
-  "version": "0.1.4",
+  "description": "按 Codex 对话连续滚动查看 apply_patch 文件差异，支持单文件和整回合恢复。",
+  "version": "0.1.5-beta.1",
   "license": "MIT",
   "winc": ">=0.4.0",
   "categories": [
@@ -18,23 +18,11 @@
     "file",
     {
       "kind": "process",
-      "command": "${plugin:dir}/.winc-bin/edit-timeline-winc.exe"
+      "command": "${plugin:dir}/bin/edit-timeline-winc.exe"
     }
   ],
   "main": {
-    "command": "${plugin:dir}/.winc-bin/edit-timeline-winc.exe",
-    "binaries": {
-      "windows-arm64": {
-        "url": "https://github.com/qiukangsong1992-sketch/edit-timeline-winc/releases/download/v0.1.4/timeline-windows-arm64.zip",
-        "sha256": "fd45231f16d57f8969480776456d2194224d5340372544381f8a621f5de99a61",
-        "size": 1575013
-      },
-      "windows-x64": {
-        "url": "https://github.com/qiukangsong1992-sketch/edit-timeline-winc/releases/download/v0.1.4/timeline-windows-x64.zip",
-        "sha256": "7f5ec669a0ea3538ba65fb4ad02b6c1b3ac09d526d2b129bd20aad89f9016f8e",
-        "size": 1697133
-      }
-    }
+    "command": "${plugin:dir}/bin/edit-timeline-winc.exe"
   },
   "contributes": {
     "pages": [

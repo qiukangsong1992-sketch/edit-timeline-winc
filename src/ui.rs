@@ -42,13 +42,17 @@ fn receive(reader: &mut impl BufRead) -> Result<Option<Value>> {
 }
 
 fn send(method: &str, params: Value, id: Option<u64>) -> Result<()> {
+    send_with_limit(method, params, id, 1024 * 1024)
+}
+
+fn send_with_limit(method: &str, params: Value, id: Option<u64>, limit: usize) -> Result<()> {
     let mut value = json!({"jsonrpc":"2.0","method":method,"params":params});
     if let Some(id) = id {
         value["id"] = json!(id);
     }
     let body = serde_json::to_vec(&value)?;
     ensure!(
-        body.len() <= 1024 * 1024,
+        body.len() <= limit,
         "内容超过 Winc 单次消息上限，无法显示完整内容"
     );
     let mut out = io::stdout().lock();
@@ -127,6 +131,8 @@ struct View {
     page: Option<Value>,
     turns: Vec<history::Turn>,
     query: String,
+    manual_scroll: bool,
+    render_limit: Option<usize>,
     tree: tree::Tree,
     probe: Probe,
     show_guide: bool,
@@ -151,14 +157,10 @@ impl View {
         };
         let mut nodes = vec![];
         if let Some(p) = &self.project {
-            // 设置页只需要数量，编辑数字时无需反复加载所有提示词和文件路径。
-            let count = if self.settings.is_some() {
+            let count = history::count(&p.db)?;
+            if self.settings.is_some() {
                 self.turns.clear();
-                history::count(&p.db)?
-            } else {
-                self.turns = history::list(&p.db)?;
-                self.turns.len()
-            };
+            }
             let global = config::global_dir()?.join("enabled").is_file();
             let local = p.dir.join("enabled").is_file();
             let excluded = config::exclusions()?;
@@ -261,17 +263,17 @@ impl View {
                     nodes.push(muted("仅记录本项目，提示词和文件快照保存在本机。"));
                     nodes.push(button("install", "为本项目配置 MCP"));
                 }
-                let key = self.query.trim().to_lowercase();
-                let filtered: Vec<_> = self
-                    .turns
-                    .iter()
-                    .filter(|t| {
-                        key.is_empty()
-                            || t.prompt.to_lowercase().contains(&key)
-                            || t.files.keys().any(|n| n.to_lowercase().contains(&key))
-                    })
-                    .collect();
-                if filtered.is_empty() {
+                // 多读一条判断是否还有记录。更早的回合不参与本次渲染或行数统计。
+                let window = &mut self.tree.window;
+                self.turns = history::list_range(&p.db, &self.query, window.start, window.len + 1)?;
+                if self.turns.is_empty() && window.start != 0 {
+                    // 另一个窗口清理历史后，原来的位置可能已经不存在。
+                    *window = tree::Window::default();
+                    self.turns = history::list_range(&p.db, &self.query, 0, window.len + 1)?;
+                }
+                window.more = self.turns.len() > window.len;
+                self.turns.truncate(window.len);
+                if self.turns.is_empty() {
                     self.tree = tree::Tree::default();
                     nodes.push(muted(if count == 0 {
                         "暂无记录"
@@ -279,32 +281,24 @@ impl View {
                         "没有匹配的记录"
                     }));
                 } else {
-                    let last = (filtered.len() - 1) / tree::PAGE_SIZE;
-                    self.tree.page = self.tree.page.min(last);
-                    let start = self.tree.page * tree::PAGE_SIZE;
-                    let end = (start + tree::PAGE_SIZE).min(filtered.len());
-                    nodes.push(self.tree.render(&p.db, &filtered[start..end])?);
-
-                    if last > 0 {
-                        let mut nav = vec![];
-                        if self.tree.page > 0 {
-                            nav.push(button("prev", "上一页"));
-                        }
-                        nav.push(muted(&format!("{} / {}", self.tree.page + 1, last + 1)));
-                        if self.tree.page < last {
-                            nav.push(button("next", "下一页"));
-                        }
-                        nodes.push(row(nav));
+                    if window.start > 0 {
+                        nodes.push(button("newer", "载入较新记录"));
+                    }
+                    let visible: Vec<_> = self.turns.iter().collect();
+                    nodes.push(self.tree.render(&p.db, &visible)?);
+                    if self.manual_scroll && self.tree.window.more {
+                        nodes.push(button("older", "载入更早记录"));
                     }
                 }
             }
         } else {
             nodes.push(muted("请先在 Winc 中打开本机项目文件夹。"));
         }
-        send(
+        send_with_limit(
             "winc/render",
             json!({"page":page["page"],"tab":page["tab"],"nodes":nodes}),
             None,
+            self.render_limit.unwrap_or(1024 * 1024),
         )
     }
 
@@ -402,8 +396,8 @@ impl View {
                 };
                 send("winc/notify", json!({"message":notice}), None)?;
             }
-            "next" => self.tree.page += 1,
-            "prev" => self.tree.page = self.tree.page.saturating_sub(1),
+            "older" if self.tree.window.more => self.tree.window.older(),
+            "newer" => self.tree.window.newer(),
             _ if id.starts_with("later:") || id.starts_with("earlier:") => {
                 self.tree.switch_files(id);
             }
@@ -484,8 +478,25 @@ impl View {
         match msg["method"].as_str().unwrap_or_default() {
             "winc/initialize" | "winc/workspaceChanged" => {
                 let page = self.page.take();
+                // 老版本若明确列出的事件中没有滚动通知，仍要能访问更早的记录。
+                let manual_scroll = args["capabilities"]["events"]
+                    .as_array()
+                    .map(|events| !events.iter().any(|event| event == "winc/scrolled"))
+                    .unwrap_or(self.manual_scroll);
+                // 只有宿主明确允许的大消息才能超过 1 MiB，Diff 等其他请求仍沿用原限制。
+                let caps = &args["capabilities"];
+                let render_limit = if msg["method"] == "winc/initialize" {
+                    caps["largeMessages"].as_array()
+                        .filter(|names| names.iter().any(|name| name == "winc/render"))
+                        .and_then(|_| caps["limits"]["message"].as_u64())
+                        .map(|bytes| bytes.min(4 * 1024 * 1024) as usize)
+                } else {
+                    self.render_limit
+                };
                 *self = Self {
                     page,
+                    manual_scroll,
+                    render_limit,
                     clearing: self.clearing,
                     ..Self::default()
                 };
@@ -497,9 +508,23 @@ impl View {
                 self.page = Some(args.clone());
                 self.probe.retry();
             }
+            "winc/scrolled" => {
+                // Winc 首次布局和追加后也会报告位置。非当前侧栏、设置页和末尾不再刷屏。
+                let Some(page) = &self.page else { return Ok(()) };
+                if args["page"] != page["page"]
+                    || args["tab"] != page["tab"]
+                    || args["nearEnd"] != true
+                    || self.settings.is_some()
+                    || !self.tree.window.more
+                {
+                    return Ok(());
+                }
+                self.tree.window.older();
+            }
             "winc/pageClosed" => {
                 self.page = None;
                 self.turns.clear();
+                self.tree.window = tree::Window::default();
                 self.tree.selected.clear();
                 self.settings = None;
                 self.show_guide = false;

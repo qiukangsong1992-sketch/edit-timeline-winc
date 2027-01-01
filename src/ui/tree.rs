@@ -10,17 +10,48 @@ use rusqlite::Connection;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 
-pub(super) const PAGE_SIZE: usize = 12;
+const INITIAL: usize = 100;
+const BATCH: usize = 50;
+// Winc 对单页节点和消息大小有上限。滚动很长的历史时保留重叠区，
+// 让宿主按稳定的行 ID 保持滚动位置，避免将数千行反复发送。
+const MAX_TURNS: usize = 300;
 const FILES_PER_TURN: usize = 15;
+
+pub(super) struct Window {
+    pub start: usize,
+    pub len: usize,
+    pub more: bool,
+}
+
+impl Default for Window {
+    fn default() -> Self {
+        Self { start: 0, len: INITIAL, more: false }
+    }
+}
+
+impl Window {
+    pub fn older(&mut self) {
+        if self.len < MAX_TURNS {
+            self.len += BATCH;
+        } else {
+            self.start += BATCH;
+        }
+    }
+
+    pub fn newer(&mut self) {
+        self.start = self.start.saturating_sub(BATCH);
+    }
+}
 
 #[derive(Default)]
 pub(super) struct Tree {
-    pub page: usize,
+    pub window: Window,
     pub selected: String,
     pub confirming: Option<String>,
     pub expanded: HashMap<String, bool>,
     // 不同回合可以同时展开，文件翻页互不影响。
-    file_pages: HashMap<String, usize>,
+    file_offsets: HashMap<String, usize>,
+    file_step: usize,
     targets: HashMap<String, Target>,
     // 只缓存可见行的统计结果，不保存解压后的正文。任一快照变化都会产生新的键。
     counts: HashMap<(Option<String>, Option<String>), String>,
@@ -170,22 +201,24 @@ impl Tree {
 
     pub fn switch_files(&mut self, item: &str) {
         if let Some(turn) = item.strip_prefix("later:") {
-            *self.file_pages.entry(turn.into()).or_default() += 1;
+            *self.file_offsets.entry(turn.into()).or_default() += self.file_step;
         } else if let Some(turn) = item.strip_prefix("earlier:") {
-            let page = self.file_pages.entry(turn.into()).or_default();
-            *page = page.saturating_sub(1);
+            let offset = self.file_offsets.entry(turn.into()).or_default();
+            *offset = offset.saturating_sub(self.file_step);
         }
     }
 
     fn files(&mut self, db: &Connection, turn: &Turn) -> Vec<Value> {
-        let page = self.file_pages.entry(turn.id.clone()).or_default();
-        *page = (*page).min(turn.files.len().saturating_sub(1) / FILES_PER_TURN);
-        let offset = *page * FILES_PER_TURN;
+        let offset = self.file_offsets.entry(turn.id.clone()).or_default();
+        if *offset >= turn.files.len() {
+            *offset = 0;
+        }
+        let offset = *offset;
         let mut items = vec![];
         if offset > 0 {
             items.push(button(&format!("earlier:{}", turn.id), "上一组文件"));
         }
-        for (path, change) in turn.files.iter().skip(offset).take(FILES_PER_TURN) {
+        for (path, change) in turn.files.iter().skip(offset).take(self.file_step) {
             let (dir, name) = parts(path);
             let (mark, label) = if change.before.is_none() {
                 ("added", "新增")
@@ -231,7 +264,7 @@ impl Tree {
                 },
             );
         }
-        if offset + FILES_PER_TURN < turn.files.len() {
+        if offset + self.file_step < turn.files.len() {
             items.push(button(&format!("later:{}", turn.id), "下一组文件"));
         }
         items
@@ -247,6 +280,14 @@ impl Tree {
                 .with_timezone(&Local);
             dated.push((stamp, *turn));
         }
+
+        // 即使同时展开数百个回合，也不能超过 Winc 的 4096 个节点。
+        // 只在展开很多回合时减小每组文件数，已展开的回合不强制收起。
+        let open_count = turns.iter().filter(|turn| {
+            self.expanded.get(&format!("open:{}", turn.id)).copied()
+                .unwrap_or(self.window.start == 0 && turn.id == turns[0].id)
+        }).count();
+        self.file_step = FILES_PER_TURN.min(MAX_TURNS / open_count.max(1)).max(1);
 
         let mut rows = vec![];
         for group in dated.chunk_by(|a, b| a.0.date_naive() == b.0.date_naive()) {
@@ -277,7 +318,7 @@ impl Tree {
                     .expanded
                     .get(&id)
                     .copied()
-                    .unwrap_or(turn.id == turns[0].id);
+                    .unwrap_or(self.window.start == 0 && turn.id == turns[0].id);
                 let count = turn.files.len();
                 let title = summary(&turn.prompt);
                 let heading = self.entry(
@@ -324,6 +365,33 @@ impl Tree {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn collapsed_turns_skip_stats_and_keep_their_own_state() {
+        let db = Connection::open_in_memory().unwrap();
+        let mut tree = Tree::default();
+        let records: Vec<_> = (0..MAX_TURNS).map(|n| Turn {
+            id: format!("{n:064}"),
+            time: Local::now().timestamp_millis(),
+            prompt: "测试".repeat(256),
+            files: (0..15).map(|i| (format!("src/{n}/{i}.js"), Change {
+                before: None, after: None
+            })).collect(),
+        }).collect();
+        let turns: Vec<_> = records.iter().collect();
+        tree.expanded.insert(format!("open:{}", turns[0].id), false);
+        tree.render(&db, &turns).unwrap();
+        assert!(tree.counts.is_empty());
+        assert_eq!(tree.targets.len(), MAX_TURNS);
+        for turn in &turns {
+            tree.expanded.insert(format!("open:{}", turn.id), true);
+        }
+        let rows = tree.render(&db, &turns).unwrap();
+        assert_eq!(tree.counts.len(), 1);
+        assert_eq!(tree.targets.len(), 2 * MAX_TURNS);
+        assert!(rows.to_string().contains("下一组文件"));
+        assert!(serde_json::to_vec(&rows).unwrap().len() < 4 * 1024 * 1024);
+    }
 
     #[test]
     fn compact_counts_color_each_sign_and_keep_one_click_target() {
