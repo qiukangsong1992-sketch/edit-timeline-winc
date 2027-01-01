@@ -62,7 +62,7 @@ impl Status {
 
     fn hint(self) -> Option<&'static str> {
         match self {
-            Self::Legacy => Some("旧版命令已停用。请配置 MCP，重启 Codex 后在 /hooks 重新信任。"),
+            Self::Legacy => Some("旧版 Hook 已停用。请在时间线设置中点击「启用 MCP」，重启 Codex 后在 /hooks 信任三项新 Hook。"),
             Self::Unavailable => {
                 Some("请在 Codex 的 /mcp 中检查 edit_timeline_codex，确认已连接。")
             }
