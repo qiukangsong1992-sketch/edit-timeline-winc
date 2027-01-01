@@ -1,4 +1,5 @@
 use crate::config::{self, Exclusions};
+use crate::deadline::Deadline;
 use crate::history::{self, Change, Changes};
 use anyhow::{ensure, Context, Result};
 use rusqlite::{params, Connection};
@@ -189,14 +190,15 @@ fn read_targets(
     selected: &BTreeSet<String>,
     old: &Index,
     exclusions: &Exclusions,
+    deadline: Deadline,
 ) -> Result<Index> {
-    let start = Instant::now();
+    deadline.check()?;
     let mut index = Index::new();
     let mut size = 0usize;
     let mut compressor = None;
     for name in selected {
         ensure!(!cache.stopped.load(Ordering::Relaxed), "项目已关闭");
-        ensure!(start.elapsed().as_secs() < 9, "读取补丁文件超时");
+        deadline.check()?;
         let Ok(path) = safe_path(root, Path::new(name)) else {
             ensure!(!old.contains_key(name), "目标路径已变更");
             continue;
@@ -204,7 +206,15 @@ fn read_targets(
         if config::blocked(&path, exclusions) {
             continue;
         }
-        let Some(bytes) = read_text(&path)? else {
+        deadline.check()?;
+        let content = read_text(&path)?;
+        #[cfg(test)]
+        if let Some(after_read) = cache.after_read {
+            after_read(name);
+        }
+        // 同步读取可能阻塞到 Hook 返回之后，最后一个文件和不存在的文件也要检查。
+        deadline.check()?;
+        let Some(bytes) = content else {
             continue;
         };
         size += bytes.len();
@@ -236,6 +246,7 @@ fn read_targets(
         }
         index.insert(name.clone(), hash);
     }
+    deadline.check()?;
     Ok(index)
 }
 
@@ -250,6 +261,9 @@ struct Pending {
 // 每个项目单独保存事件和正文，跨项目只共享内存额度。
 #[derive(Default, Serialize, Deserialize)]
 pub struct Collector {
+    #[cfg(test)]
+    #[serde(skip)]
+    after_read: Option<fn(&str)>,
     pending: BTreeMap<String, Pending>,
     #[serde(skip)]
     bodies: BTreeMap<String, Box<[u8]>>,
@@ -372,11 +386,14 @@ impl Collector {
         event: &Value,
         exclusions: &Exclusions,
         limits: crate::retention::Limits,
+        deadline: Deadline,
     ) -> Result<bool> {
+        deadline.check()?;
         if !accepts(event) {
             return Ok(false);
         }
         self.expire(db)?;
+        deadline.check()?;
         let field = |key: &str| {
             event[key]
                 .as_str()
@@ -391,6 +408,12 @@ impl Collector {
                 .chars()
                 .take(4096)
                 .collect();
+            // 等待写锁也消耗同一次请求的时间。事务超时回滚，不缓存过期提示词。
+            let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            deadline.check()?;
+            history::cleanup(&tx, limits)?;
+            deadline.check()?;
+            tx.commit()?;
             // 没有实际文件修改的回合不写入提示词。
             self.prompts.insert(id, (prompt, SystemTime::now()));
             if self.prompts.len() > 64 {
@@ -403,9 +426,6 @@ impl Collector {
                     .clone();
                 self.prompts.remove(&oldest);
             }
-            let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-            history::cleanup(&tx, limits)?;
-            tx.commit()?;
             return Ok(false);
         }
         let tool = format!("{id}:{}", field("tool_use_id")?);
@@ -424,7 +444,8 @@ impl Collector {
                 let Some(selected) = targets(event, root, cwd) else {
                     return Ok(false);
                 };
-                read_targets(self, root, &selected, &Index::new(), exclusions).map(|before| {
+                read_targets(self, root, &selected, &Index::new(), exclusions, deadline).and_then(|before| {
+                    deadline.check()?;
                     self.pending.insert(
                         tool,
                         Pending {
@@ -434,10 +455,10 @@ impl Collector {
                             exclusions: exclusions.clone(),
                         },
                     );
-                    false
+                    Ok(false)
                 })
             }
-            Some("PostToolUse") => self.finish(db, root, &id, &tool, exclusions, limits),
+            Some("PostToolUse") => self.finish(db, root, &id, &tool, exclusions, limits, deadline),
             _ => Ok(false),
         };
         // 成功、超时、读取出错都要释放本次不再引用的内容。
@@ -453,7 +474,9 @@ impl Collector {
         tool: &str,
         exclusions: &Exclusions,
         limits: crate::retention::Limits,
+        deadline: Deadline,
     ) -> Result<bool> {
+        deadline.check()?;
         let Some(pending) = self.pending.remove(tool) else {
             return Ok(false);
         };
@@ -461,7 +484,7 @@ impl Collector {
             return Ok(false);
         }
         let before = pending.before;
-        let after = read_targets(self, root, &pending.selected, &before, exclusions)?;
+        let after = read_targets(self, root, &pending.selected, &before, exclusions, deadline)?;
         self.remember(&after);
         let mut changes = Changes::new();
         for key in before.keys().chain(after.keys()) {
@@ -481,6 +504,7 @@ impl Collector {
 
         // 读取补丁期间不占写锁。清空历史和提交在同一个写事务边界上核对，防止旧内容重新出现。
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        deadline.check()?;
         if self.epoch != history::epoch(&tx)? {
             return Ok(false);
         }
@@ -495,6 +519,7 @@ impl Collector {
         }
         for change in changes.values() {
             for hash in change.before.iter().chain(change.after.iter()) {
+                deadline.check()?;
                 history::snapshot(&tx, hash, &self.bodies[hash])?;
             }
         }
@@ -507,6 +532,7 @@ impl Collector {
         if self.stopped.load(Ordering::Relaxed) {
             return Ok(false);
         }
+        deadline.check()?;
         tx.commit()?;
         self.prompts.remove(id);
         Ok(true)
@@ -517,6 +543,96 @@ impl Collector {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    fn timing_event() -> Value {
+        json!({
+            "hook_event_name":"PreToolUse", "session_id":"s", "turn_id":"t",
+            "tool_use_id":"slow", "tool_name":"apply_patch",
+            "tool_input":{"command":"*** Begin Patch\n*** Update File: a.txt\n*** Update File: b.txt\n*** End Patch"}
+        })
+    }
+
+    fn pause_on_last_file(name: &str) {
+        if name == "b.txt" {
+            std::thread::sleep(Duration::from_millis(300));
+        }
+    }
+
+    #[test]
+    fn slow_final_read_discards_entire_pre_and_allows_next_patch() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let mut db = history::open(&root.join("db"))?;
+        let mut collector = Collector::default();
+        let mut event = timing_event();
+        let limits = crate::retention::Limits::default();
+        let exclusions = Exclusions::new();
+        fs::write(root.join("a.txt"), "original")?;
+        fs::write(root.join("b.txt"), "original")?;
+        collector.after_read = Some(pause_on_last_file);
+        let error = collector.record(&mut db, root, root, &event, &exclusions, limits, Deadline::with_work_ms(180)).unwrap_err();
+        assert_eq!(error.downcast_ref::<std::io::Error>().unwrap().kind(), std::io::ErrorKind::TimedOut);
+        assert!(collector.pending.is_empty() && collector.bodies.is_empty());
+        assert_eq!(collector.bytes, 0);
+
+        collector.after_read = None;
+        fs::write(root.join("a.txt"), "changed after timeout")?;
+        event["hook_event_name"] = json!("PostToolUse");
+        assert!(!collector.record(&mut db, root, root, &event, &exclusions, limits, Deadline::start())?);
+        assert_eq!(history::count(&db)?, 0);
+
+        event["tool_use_id"] = json!("fresh");
+        event["hook_event_name"] = json!("PreToolUse");
+        collector.record(&mut db, root, root, &event, &exclusions, limits, Deadline::start())?;
+        fs::write(root.join("a.txt"), "new")?;
+        event["hook_event_name"] = json!("PostToolUse");
+        assert!(collector.record(&mut db, root, root, &event, &exclusions, limits, Deadline::start())?);
+        let rows = history::list(&db)?;
+        assert_eq!(rows.len(), 1);
+        let change = &rows[0].files["a.txt"];
+        assert_eq!(history::text(&db, &change.before)?, "changed after timeout");
+        assert_eq!(history::text(&db, &change.after)?, "new");
+        Ok(())
+    }
+
+    #[test]
+    fn slow_post_and_late_write_lock_do_not_commit() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let dir = root.join("db");
+        let mut db = history::open(&dir)?;
+        let mut collector = Collector::default();
+        let limits = crate::retention::Limits::default();
+        let exclusions = Exclusions::new();
+        for test in ["read", "lock"] {
+            let mut event = timing_event();
+            event["tool_use_id"] = json!(test);
+            collector.after_read = None;
+            fs::write(root.join("a.txt"), "before")?;
+            collector.record(&mut db, root, root, &event, &exclusions, limits, Deadline::start())?;
+            fs::write(root.join("a.txt"), "after")?;
+            event["hook_event_name"] = json!("PostToolUse");
+            let holder = if test == "lock" {
+                let lock = history::open(&dir)?;
+                lock.execute_batch("BEGIN IMMEDIATE")?;
+                Some(std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(300));
+                    lock.execute_batch("ROLLBACK").unwrap();
+                }))
+            } else {
+                // b.txt 不存在，读到“文件不存在”也可能在截止时间之后。
+                collector.after_read = Some(pause_on_last_file);
+                None
+            };
+            let err = collector.record(&mut db, root, root, &event, &exclusions, limits, Deadline::with_work_ms(180)).unwrap_err();
+            if let Some(thread) = holder { thread.join().unwrap(); }
+            assert_eq!(err.downcast_ref::<std::io::Error>().unwrap().kind(), std::io::ErrorKind::TimedOut);
+            assert!(collector.pending.is_empty());
+            assert_eq!(history::count(&db)?, 0);
+            assert_eq!(db.query_row("SELECT count(*) FROM done", [], |r| r.get::<_, i64>(0))?, 0);
+        }
+        Ok(())
+    }
 
     #[test]
     fn skips_unsafe_paths_and_private_files() {
@@ -559,7 +675,7 @@ mod tests {
         });
         fs::write(root.join("Secrets.JSON"), "before")?;
         fs::write(root.join("id_ecdsa"), "private")?;
-        collector.record(&mut db, &root, &root, &event, &exclusions, limits)?;
+        collector.record(&mut db, &root, &root, &event, &exclusions, limits, Deadline::start())?;
         assert!(collector.bodies.is_empty());
 
         fs::write(root.join("Secrets.JSON"), "after")?;
@@ -568,7 +684,7 @@ mod tests {
         fs::write(root.join("cert.p12"), "certificate")?;
         fs::write(root.join("secrets.example.json"), "example")?;
         event["hook_event_name"] = json!("PostToolUse");
-        assert!(collector.record(&mut db, &root, &root, &event, &exclusions, limits)?);
+        assert!(collector.record(&mut db, &root, &root, &event, &exclusions, limits, Deadline::start())?);
         let turns = history::list(&db)?;
         assert_eq!(turns[0].files.len(), 1);
         assert!(turns[0].files.contains_key("secrets.example.json"));
@@ -608,14 +724,14 @@ mod tests {
         });
         fs::write(root.join("removed"), "old")?;
         fs::write(root.join("edited"), "original")?;
-        collector.record(&mut db, &root, &root, &event, &Exclusions::new(), limits)?;
+        collector.record(&mut db, &root, &root, &event, &Exclusions::new(), limits, Deadline::start())?;
         history::cleanup(&db, limits)?;
         fs::remove_file(root.join("removed"))?;
         fs::write(root.join("added"), "new")?;
         fs::write(root.join("edited"), "tool")?;
         fs::write(root.join(".env"), "ignored")?;
         event["hook_event_name"] = json!("PostToolUse");
-        collector.record(&mut db, &root, &root, &event, &Exclusions::new(), limits)?;
+        collector.record(&mut db, &root, &root, &event, &Exclusions::new(), limits, Deadline::start())?;
         let turns = history::list(&db)?;
         assert_eq!(turns[0].files.len(), 3);
         fs::write(root.join("edited"), "manual")?;
@@ -652,9 +768,9 @@ mod tests {
             "tool_use_id":"call1","tool_name":"apply_patch",
             "tool_input":{"command":"*** Begin Patch\n*** Update File: one.txt\n*** Update File: two.txt\n*** End Patch"}
         });
-        cache.record(&mut db, &root, &root, &event, &excluded, limits)?;
+        cache.record(&mut db, &root, &root, &event, &excluded, limits, Deadline::start())?;
         event["tool_use_id"] = json!("call2");
-        cache.record(&mut db, &root, &root, &event, &excluded, limits)?;
+        cache.record(&mut db, &root, &root, &event, &excluded, limits, Deadline::start())?;
         assert_eq!(cache.pending.len(), 2);
         assert_eq!(cache.bodies.len(), 1);
         assert!(cache.bytes > 0);
@@ -665,11 +781,11 @@ mod tests {
         assert!(!cache.has_cached_data());
         assert_eq!(cache.bytes, 0);
 
-        cache.record(&mut db, &root, &root, &event, &excluded, limits)?;
+        cache.record(&mut db, &root, &root, &event, &excluded, limits, Deadline::start())?;
         crate::retention::clear(tmp.path(), &dir, crate::retention::Scope::Current)?;
         fs::write(root.join("one.txt"), "changed after clear")?;
         event["hook_event_name"] = json!("PostToolUse");
-        assert!(!cache.record(&mut db, &root, &root, &event, &excluded, limits)?);
+        assert!(!cache.record(&mut db, &root, &root, &event, &excluded, limits, Deadline::start())?);
         assert_eq!(cache.bytes, 0);
         assert_eq!(history::count(&db)?, 0);
         Ok(())
@@ -692,7 +808,7 @@ mod tests {
         for tool in ["Bash", "exec_command", "mcp__tool", "apply_patch_extra"] {
             event["tool_name"] = json!(tool);
             assert!(!accepts(&event));
-            cache.record(&mut db, &root, &root, &event, &excluded, limits)?;
+            cache.record(&mut db, &root, &root, &event, &excluded, limits, Deadline::start())?;
         }
         event["tool_name"] = json!("apply_patch");
         for cmd in [
@@ -702,7 +818,7 @@ mod tests {
             "*** Begin Patch\n*** End Patch",
         ] {
             event["tool_input"]["command"] = json!(cmd);
-            cache.record(&mut db, &root, &root, &event, &excluded, limits)?;
+            cache.record(&mut db, &root, &root, &event, &excluded, limits, Deadline::start())?;
         }
         assert!(!cache.has_cached_data());
         assert!(cache.bodies.is_empty());
@@ -725,26 +841,26 @@ mod tests {
             "hook_event_name":"UserPromptSubmit","prompt":"first","session_id":"s","turn_id":"t1","tool_use_id":"1",
             "tool_name":"apply_patch", "tool_input":{"command":"*** Begin Patch\n*** Update File: a.txt\n*** End Patch"}
         });
-        cache.record(&mut db, &root, &root, &event, &excluded, limits)?;
+        cache.record(&mut db, &root, &root, &event, &excluded, limits, Deadline::start())?;
         assert_eq!(
             db.query_row("SELECT count(*) FROM turns", [], |r| r.get::<_, i64>(0))?,
             0
         );
         event["hook_event_name"] = json!("PreToolUse");
-        cache.record(&mut db, &root, &root, &event, &excluded, limits)?;
+        cache.record(&mut db, &root, &root, &event, &excluded, limits, Deadline::start())?;
         fs::write(&file, "new")?;
         event["hook_event_name"] = json!("PostToolUse");
-        cache.record(&mut db, &root, &root, &event, &excluded, limits)?;
+        cache.record(&mut db, &root, &root, &event, &excluded, limits, Deadline::start())?;
         assert_eq!(history::list(&db)?[0].prompt, "first");
         let hash = digest(b"new");
         let cached = cache.bodies[&hash].as_ptr();
 
         event["tool_use_id"] = json!("2");
         event["hook_event_name"] = json!("PreToolUse");
-        cache.record(&mut db, &root, &root, &event, &excluded, limits)?;
+        cache.record(&mut db, &root, &root, &event, &excluded, limits, Deadline::start())?;
         assert_eq!(cache.bodies[&hash].as_ptr(), cached);
         event["hook_event_name"] = json!("PostToolUse");
-        assert!(!cache.record(&mut db, &root, &root, &event, &excluded, limits)?);
+        assert!(!cache.record(&mut db, &root, &root, &event, &excluded, limits, Deadline::start())?);
 
         let modified = fs::metadata(&file)?.modified()?;
         fs::write(&file, "alt")?;
@@ -755,10 +871,10 @@ mod tests {
         event["turn_id"] = json!("t2");
         event["tool_use_id"] = json!("3");
         event["hook_event_name"] = json!("PreToolUse");
-        cache.record(&mut db, &root, &root, &event, &excluded, limits)?;
+        cache.record(&mut db, &root, &root, &event, &excluded, limits, Deadline::start())?;
         fs::write(&file, "end")?;
         event["hook_event_name"] = json!("PostToolUse");
-        cache.record(&mut db, &root, &root, &event, &excluded, limits)?;
+        cache.record(&mut db, &root, &root, &event, &excluded, limits, Deadline::start())?;
         let turns = history::list(&db)?;
         assert_eq!(history::text(&db, &turns[0].files["a.txt"].before)?, "alt");
         for (_, at) in &mut cache.recent {

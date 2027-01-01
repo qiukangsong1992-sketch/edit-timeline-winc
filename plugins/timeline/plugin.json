@@ -5,7 +5,7 @@
   "id": "karson1992.edit-timeline",
   "name": "edit-timeline-codex",
   "description": "按 Codex 对话连续滚动查看 apply_patch 文件差异，支持单文件和整回合恢复。",
-  "version": "0.1.5-beta.1",
+  "version": "0.1.5",
   "license": "MIT",
   "winc": ">=0.4.0",
   "categories": [
@@ -18,11 +18,11 @@
     "file",
     {
       "kind": "process",
-      "command": "${plugin:dir}/bin/edit-timeline-winc.exe"
+      "command": "${plugin:dir}/.winc-bin/edit-timeline-winc.exe"
     }
   ],
   "main": {
-    "command": "${plugin:dir}/bin/edit-timeline-winc.exe"
+    "command": "${plugin:dir}/.winc-bin/edit-timeline-winc.exe"
   },
   "contributes": {
     "pages": [

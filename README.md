@@ -1,6 +1,6 @@
 # edit-timeline-codex · Winc
 
-> **从 0.1.3 升级后，请先在时间线设置中点击「启用 MCP」。** 重启 Codex，在 `/hooks` 中核对并信任三项新 Hook。旧命令已停用，完成配置前的改动无法补录。[查看升级步骤](plugins/timeline/README.md#升级到-014)
+> **升级到 0.1.5 前，请先保存工作并完全退出使用插件的 Codex 客户端。** 新旧版本的进程通信格式不同。市场版 0.1.4 的 MCP 配置可以沿用，0.1.3 和本地测试版用户请按[升级步骤](plugins/timeline/README.md#升级到-015)重新配置。
 
 在终端使用 Codex 时，你可以在 Winc 侧栏按对话回合查看改动。展开一个回合，就能看到当时的提示词和修改过的文件。点击文件名，即可在 Winc 原生 Diff 视图中对比这一回合修改前后的内容。
 
@@ -10,7 +10,7 @@
 
 [使用方法、权限和数据存储](plugins/timeline/README.md) · [安装包](https://github.com/qiukangsong1992-sketch/edit-timeline-winc/releases) · [云端构建](https://github.com/qiukangsong1992-sketch/edit-timeline-winc/actions)
 
-在 Windows x64 或 ARM64 的 Winc 插件市场搜索 `edit-timeline-codex`，或在插件设置中导入 Release 中的 `edit-timeline-winc-0.1.4.zip`。Winc 会下载并校验对应架构的程序。无需安装 Rust 或 Node.js。
+在 Windows x64 或 ARM64 的 Winc 插件市场搜索 `edit-timeline-codex`，或在插件设置中导入 Release 中的 `edit-timeline-winc-0.1.5.zip`。Winc 会下载并校验对应架构的程序。无需安装 Rust 或 Node.js。
 
 需要支持 `mcp_tool` Hook 的本地 Codex。完成配置后，只要 Winc 在运行，就无需每次先打开时间线。全局采集默认关闭，开启后也会记录未在 Winc 打开的项目。完全退出 Winc 后停止采集。
 

@@ -2,6 +2,7 @@
 //! 主进程直接在内存中投递事件，其他连接经管道转发。一个线程负责排序、快照和提交。
 use crate::{
     capture, config, data_dir,
+    deadline::Deadline,
     handoff::{self, Journal, Projects},
     history,
     retention::Limits,
@@ -21,7 +22,7 @@ use std::{
         mpsc, Arc,
     },
     thread,
-    time::{Duration, Instant},
+    time::Duration,
 };
 use tempfile::NamedTempFile;
 use tokio::{
@@ -75,8 +76,9 @@ impl Router {
     pub fn new(channel: &str) -> Result<Self> {
         let login = terminal::logon_id().context("无法确认登录会话")?;
         let base = data_dir()?;
+        // v2 在管道帧中携带截止时间，不让仍在运行的旧版接收端误读新协议。
         let scope = capture::digest(
-            format!("v1\0{login:?}\0{}\0{channel}", crate::project_id(&base)).as_bytes(),
+            format!("v2\0{login:?}\0{}\0{channel}", crate::project_id(&base)).as_bytes(),
         );
         Ok(Self {
             dir: base.join(format!("mcp-{scope}")),
@@ -86,7 +88,7 @@ impl Router {
         })
     }
 
-    fn elect(&mut self, root: &Path, deadline: Instant) -> Result<bool> {
+    fn elect(&mut self, root: &Path, deadline: Deadline) -> Result<bool> {
         // Winc 退出后多个连接仍可能同时收到事件。此时没有服务端，不能把
         // 其他连接短暂持有的选举锁当成已就绪的接收器。
         let endpoint = self.dir.join("endpoint.json");
@@ -133,6 +135,7 @@ impl Router {
     }
 
     pub fn dispatch(&mut self, event: Value) -> Result<()> {
+        let deadline = Deadline::start();
         let path = Path::new(event["cwd"].as_str().context("缺少 cwd")?);
         ensure!(path.is_absolute(), "工作目录必须为绝对路径");
         let cwd = path.canonicalize()?;
@@ -141,18 +144,15 @@ impl Router {
         };
         // 一次 Hook 只用一个等待期限。旧管道失效时，锁可能还在释放，
         // 也可能有别的连接刚抢到锁、尚未发布自己的管道。
-        let deadline = Instant::now() + Duration::from_secs(4);
         let mut payload = None;
         loop {
+            deadline.check()?;
             if !self.elect(&root, deadline)? {
                 return Ok(());
             }
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                return Err(io::Error::from(ErrorKind::TimedOut).into());
-            }
+            deadline.check()?;
             let result = if let Some(leader) = &self.leader {
-                let result = leader.submit(event.clone(), remaining);
+                let result = leader.submit(event.clone(), deadline);
                 // 已交给存活的本地接收器时，直接返回采集结果，不重试业务错误。
                 if !leader.sender.is_closed() {
                     return result;
@@ -167,7 +167,7 @@ impl Router {
                         payload.insert(data)
                     }
                 };
-                self.runtime.block_on(forward(&self.dir, data, remaining))
+                self.runtime.block_on(forward(&self.dir, data, deadline))
             };
             let Err(error) = result else { return Ok(()) };
             // 身份校验、事件处理等错误不能重发。主进程在应答前退出时，
@@ -175,7 +175,7 @@ impl Router {
             if !error
                 .downcast_ref::<io::Error>()
                 .is_some_and(transient_pipe_error)
-                || Instant::now() >= deadline
+                || deadline.check().is_err()
             {
                 if !crate::project_open(&crate::workspace(&root)?)?
                     && terminal::running_editor().is_none()
@@ -185,7 +185,7 @@ impl Router {
                 return Err(error);
             }
             thread::sleep(
-                Duration::from_millis(8).min(deadline.saturating_duration_since(Instant::now())),
+                Duration::from_millis(8).min(deadline.remaining()),
             );
         }
     }
@@ -202,14 +202,16 @@ fn transient_pipe_error(error: &io::Error) -> bool {
     ) || matches!(error.raw_os_error(), Some(32 | 33 | 231 | 232 | 233))
 }
 
-async fn forward(dir: &Path, data: &[u8], remaining: Duration) -> Result<()> {
-    timeout(remaining, async {
+async fn forward(dir: &Path, data: &[u8], deadline: Deadline) -> Result<()> {
+    timeout(deadline.remaining(), async {
         let ep: Endpoint = serde_json::from_slice(&fs::read(dir.join("endpoint.json"))?)?;
         let mut pipe = ClientOptions::new().open(ep.path())?;
         let mut greeting = [0; 32];
         pipe.read_exact(&mut greeting).await?;
         ensure!(greeting == ep.server, "接收端身份不匹配");
         pipe.write_all(&ep.client).await?;
+        deadline.check()?;
+        pipe.write_u64_le(deadline.to_wire()).await?;
         pipe.write_u32_le(data.len() as u32).await?;
         pipe.write_all(data).await?;
         // PreToolUse 必须等到旧内容就绪，Codex 才能继续修改文件。
@@ -223,16 +225,17 @@ async fn forward(dir: &Path, data: &[u8], remaining: Duration) -> Result<()> {
     .context("等待时间线响应超时")?
 }
 
-async fn receive(pipe: &mut NamedPipeServer, ep: &Endpoint) -> Result<Value> {
+async fn receive(pipe: &mut NamedPipeServer, ep: &Endpoint) -> Result<(Value, Deadline)> {
     pipe.write_all(&ep.server).await?;
     let mut token = [0; 32];
     pipe.read_exact(&mut token).await?;
     ensure!(token == ep.client, "管道凭据无效");
+    let deadline = Deadline::from_wire(pipe.read_u64_le().await?)?;
     let len = pipe.read_u32_le().await? as usize;
     ensure!(len <= MAX_INPUT, "Hook 输入过大");
     let mut raw = vec![0; len];
     pipe.read_exact(&mut raw).await?;
-    Ok(serde_json::from_slice(&raw)?)
+    Ok((serde_json::from_slice(&raw)?, deadline))
 }
 
 // 每个项目独立一个 Collector。共享进程最多缓存 64 MiB 压缩正文，
@@ -245,7 +248,9 @@ struct Hub {
 }
 
 impl Hub {
-    fn handle(&mut self, event: &Value) -> Result<()> {
+    fn handle(&mut self, event: &Value, deadline: Deadline) -> Result<()> {
+        // 本地队列和远端管道共用入口，过期任务不得打开项目库或捕获新内容。
+        deadline.check()?;
         if !capture::accepts(event) || self.stopped.load(Ordering::Relaxed) {
             return Ok(());
         }
@@ -262,6 +267,7 @@ impl Hub {
         if event["hook_event_name"] == "PostToolUse" && !self.projects.contains_key(&key) {
             return Ok(());
         }
+        deadline.check()?;
         if !self.connections.contains_key(&key) {
             self.connections.insert(key.clone(), history::open(&dir)?);
         }
@@ -282,7 +288,9 @@ impl Hub {
         let collector = self.projects.entry(key.clone()).or_default();
         collector.stopped = self.stopped.clone();
         collector.other_bytes = other_bytes;
-        if collector.record(db, &root, &cwd, event, &excluded, limits)? {
+        deadline.check()?;
+        db.busy_timeout(deadline.remaining().min(Duration::from_secs(3)))?;
+        if collector.record(db, &root, &cwd, event, &excluded, limits, deadline)? {
             fs::write(dir.join("updated"), b"1")?;
         }
         Ok(())
@@ -306,12 +314,13 @@ impl Hub {
 struct Registration(PathBuf);
 
 struct Request {
+    deadline: Deadline,
     event: Value,
     reply: mpsc::Sender<Result<()>>,
 }
 
 impl Registration {
-    async fn publish(dir: &Path, ep: &Endpoint, deadline: Instant) -> Result<Self> {
+    async fn publish(dir: &Path, ep: &Endpoint, deadline: Deadline) -> Result<Self> {
         let path = dir.join("endpoint.json");
         let mut file = NamedTempFile::new_in(dir)?;
         file.write_all(&serde_json::to_vec(ep)?)?;
@@ -322,7 +331,7 @@ impl Registration {
                 // ACCESS_DENIED / SHARING_VIOLATION / LOCK_VIOLATION。
                 Err(err)
                     if matches!(err.error.raw_os_error(), Some(5 | 32 | 33))
-                        && Instant::now() < deadline =>
+                        && deadline.check().is_ok() =>
                 {
                     // 保留主锁和同一份临时文件，避免重选、重建管道或暴露半份凭据。
                     file = err.file;
@@ -348,7 +357,7 @@ async fn listen(
     stopped: Arc<AtomicBool>,
     ready: mpsc::Sender<Result<()>>,
     mut local: queue::UnboundedReceiver<Request>,
-    deadline: Instant,
+    deadline: Deadline,
 ) -> Result<()> {
     let mut journal = Journal::attach(&mapping, owner)?;
     let mut projects = journal.load().context("恢复进行中的补丁失败")?;
@@ -395,7 +404,7 @@ async fn listen(
             request = local.recv() => {
                 // 标准输入关闭时不清除交接区，其他连接可能还在等待 PostToolUse。
                 let Some(request) = request else { return Ok(()) };
-                let result = hub.handle(&request.event).and_then(|_| journal.save(&hub.projects));
+                let result = hub.handle(&request.event, request.deadline).and_then(|_| journal.save(&hub.projects));
                 let _ = request.reply.send(result);
                 continue;
             }
@@ -406,8 +415,8 @@ async fn listen(
             }
             connected = pipe.connect() => connected?,
         }
-        if let Ok(Ok(event)) = timeout(Duration::from_secs(2), receive(&mut pipe, &ep)).await {
-            let result = hub.handle(&event).and_then(|_| journal.save(&hub.projects));
+        if let Ok(Ok((event, deadline))) = timeout(Duration::from_secs(2), receive(&mut pipe, &ep)).await {
+            let result = hub.handle(&event, deadline).and_then(|_| journal.save(&hub.projects));
             if let Err(e) = &result {
                 eprintln!("edit-timeline-codex · {e:#}");
             }
@@ -427,12 +436,13 @@ struct Receiver {
 }
 
 impl Receiver {
-    fn submit(&self, event: Value, remaining: Duration) -> Result<()> {
+    fn submit(&self, event: Value, deadline: Deadline) -> Result<()> {
+        deadline.check()?;
         let (reply, result) = mpsc::channel();
         self.sender
-            .send(Request { event, reply })
+            .send(Request { event, deadline, reply })
             .map_err(|_| io::Error::from(ErrorKind::BrokenPipe))?;
-        result.recv_timeout(remaining).map_err(|err| match err {
+        result.recv_timeout(deadline.remaining()).map_err(|err| match err {
             mpsc::RecvTimeoutError::Timeout => io::Error::from(ErrorKind::TimedOut),
             mpsc::RecvTimeoutError::Disconnected => io::Error::from(ErrorKind::BrokenPipe),
         })?
@@ -443,7 +453,7 @@ impl Receiver {
         owner: File,
         mapping: Arc<OwnedHandle>,
         editor: Option<OwnedHandle>,
-        deadline: Instant,
+        deadline: Deadline,
     ) -> Result<Self> {
         let (send, ready) = mpsc::channel();
         let (sender, local) = queue::unbounded_channel();
@@ -464,7 +474,47 @@ impl Receiver {
                 let _ = send.send(Err(error));
             }
         });
-        ready.recv_timeout(deadline.saturating_duration_since(Instant::now()))??;
+        ready.recv_timeout(deadline.remaining())??;
         Ok(Self { sender, worker })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn expired_local_queue_request_never_touches_workspace() {
+        let (sender, mut local) = queue::unbounded_channel();
+        let worker = thread::spawn(move || {
+            let request: Request = local.blocking_recv().unwrap();
+            let mut hub = Hub {
+                projects: Projects::new(),
+                connections: BTreeMap::new(),
+                stopped: Arc::new(AtomicBool::new(false)),
+                manual_only: false,
+            };
+            // 模拟前一个请求占住接收线程，当前请求在队列中耗尽剩余预算。
+            thread::sleep(Duration::from_millis(250));
+            let result = hub.handle(&request.event, request.deadline);
+            assert!(hub.projects.is_empty() && hub.connections.is_empty());
+            request.reply.send(result).unwrap();
+        });
+        let receiver = Receiver { sender, worker };
+        let event = json!({"hook_event_name":"PreToolUse","tool_name":"apply_patch"});
+        let err = receiver.submit(event, Deadline::with_work_ms(150)).unwrap_err();
+        receiver.worker.join().unwrap();
+        assert_eq!(err.downcast_ref::<io::Error>().unwrap().kind(), ErrorKind::TimedOut);
+    }
+
+    #[test]
+    fn pipe_transit_does_not_restart_the_clock() {
+        let deadline = Deadline::with_work_ms(100);
+        let wire = deadline.to_wire();
+        assert_eq!(Deadline::from_wire(wire).unwrap().to_wire(), wire);
+        thread::sleep(Duration::from_millis(200));
+        assert!(Deadline::from_wire(wire).is_err());
+        assert!(Deadline::from_wire(u64::MAX).is_err());
     }
 }

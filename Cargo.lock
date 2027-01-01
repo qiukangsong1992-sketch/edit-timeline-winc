@@ -117,7 +117,7 @@ dependencies = [
 
 [[package]]
 name = "edit-timeline-winc"
-version = "0.1.5-beta.1"
+version = "0.1.5"
 dependencies = [
  "anyhow",
  "blake3",
