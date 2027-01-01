@@ -221,7 +221,8 @@ fn read_targets(
                 .compress(&bytes)?
                 .into_boxed_slice();
             // 限额优先留给正在处理的补丁，不让可复用缓存挤占本次需要的空间。
-            if cache.other_bytes + cache.bytes + body.len() > 64 * LIMIT && !cache.recent.is_empty() {
+            if cache.other_bytes + cache.bytes + body.len() > 64 * LIMIT && !cache.recent.is_empty()
+            {
                 cache.recent.clear();
                 let keep: BTreeSet<_> = index.values().chain(old.values()).collect();
                 cache.release_except(&keep);
@@ -272,7 +273,10 @@ impl Collector {
     }
 
     pub fn pending_hashes(&self) -> BTreeSet<String> {
-        self.pending.values().flat_map(|p| p.before.values().cloned()).collect()
+        self.pending
+            .values()
+            .flat_map(|p| p.before.values().cloned())
+            .collect()
     }
 
     pub fn compressed(&self, hash: &str) -> &[u8] {
@@ -348,10 +352,15 @@ impl Collector {
     pub fn expire_memory(&mut self) {
         self.recent
             .retain(|(_, at)| at.elapsed() < Duration::from_secs(300));
-        self.prompts
-            .retain(|_, (_, at)| at.elapsed().is_ok_and(|age| age < Duration::from_secs(1800)));
-        self.pending
-            .retain(|_, p| p.created.elapsed().is_ok_and(|age| age < Duration::from_secs(1800)));
+        self.prompts.retain(|_, (_, at)| {
+            at.elapsed()
+                .is_ok_and(|age| age < Duration::from_secs(1800))
+        });
+        self.pending.retain(|_, p| {
+            p.created
+                .elapsed()
+                .is_ok_and(|age| age < Duration::from_secs(1800))
+        });
         self.release_except(&BTreeSet::new());
     }
 
@@ -473,6 +482,11 @@ impl Collector {
         // 读取补丁期间不占写锁。清空历史和提交在同一个写事务边界上核对，防止旧内容重新出现。
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         if self.epoch != history::epoch(&tx)? {
+            return Ok(false);
+        }
+        // 上个主进程可能已提交数据库，但还没确认回调就退出了。
+        if tx.query_row("SELECT EXISTS(SELECT 1 FROM done WHERE id=?)", [tool], |row| row.get::<_,bool>(0))? {
+            self.prompts.remove(id);
             return Ok(false);
         }
         for change in changes.values() {

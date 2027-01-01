@@ -5,7 +5,10 @@ use std::{
     os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
     path::{Path, PathBuf},
     ptr::null_mut,
-    sync::{atomic::{AtomicBool, Ordering}, Arc},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
     thread,
 };
 use tokio::sync::oneshot;
@@ -18,13 +21,13 @@ use windows_sys::Win32::{
             TH32CS_SNAPPROCESS,
         },
         Threading::{
-            GetCurrentProcess, OpenProcess, OpenProcessToken, WaitForSingleObject,
-            INFINITE, PROCESS_QUERY_LIMITED_INFORMATION,
+            GetCurrentProcess, OpenProcess, OpenProcessToken, WaitForSingleObject, INFINITE,
+            PROCESS_QUERY_LIMITED_INFORMATION,
         },
     },
 };
 
-pub fn logon_id() -> Option<(i32,u32)> {
+pub fn logon_id() -> Option<(i32, u32)> {
     logon(unsafe { GetCurrentProcess() })
 }
 
@@ -102,7 +105,8 @@ pub fn enabled_root(cwd: &Path) -> Result<Option<PathBuf>> {
     for root in cwd.ancestors() {
         let dir = workspace(root)?;
         if crate::project_open(&dir)? {
-            let enabled = dir.join("enabled").is_file() || config::global_dir()?.join("enabled").is_file();
+            let enabled =
+                dir.join("enabled").is_file() || config::global_dir()?.join("enabled").is_file();
             return Ok(enabled.then(|| root.to_owned()));
         }
     }

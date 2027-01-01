@@ -63,18 +63,24 @@ fn patch(client: &mut common::Client, home: &Path, session: &str) {
     println!("session={session} patch={:?}", start.elapsed());
 }
 
-fn endpoint(dir:&Path) -> PathBuf {
-    let mut endpoints=fs::read_dir(dir.parent().unwrap()).unwrap()
-        .flatten().map(|e|e.path().join("endpoint.json")).filter(|p|p.is_file());
-    let first=endpoints.next().expect("missing MCP endpoint");
+fn endpoint(dir: &Path) -> PathBuf {
+    let mut endpoints = fs::read_dir(dir.parent().unwrap())
+        .unwrap()
+        .flatten()
+        .map(|e| e.path().join("endpoint.json"))
+        .filter(|p| p.is_file());
+    let first = endpoints.next().expect("missing MCP endpoint");
     assert!(endpoints.next().is_none());
     first
 }
 
 fn wait_for_exit(dir: &Path) {
     let start = Instant::now();
-    while fs::read_dir(dir.parent().unwrap()).unwrap().flatten()
-        .any(|e|e.path().join("endpoint.json").exists()) {
+    while fs::read_dir(dir.parent().unwrap())
+        .unwrap()
+        .flatten()
+        .any(|e| e.path().join("endpoint.json").exists())
+    {
         assert!(
             start.elapsed() < Duration::from_secs(5),
             "collector still running"
@@ -226,53 +232,106 @@ fn no_editor_or_excluded_or_disabled_project_does_not_start() {
     wait_for_exit(&dir);
 }
 #[test]
-fn second_connection_recovers_pending_patch_after_leader_is_killed(){
-    let temp=tempfile::tempdir().unwrap();
-    let home=temp.path();
-    let dir=setup(home);
-    let editor=open_editor(home);
-    let mut leader=common::Client::start(home);
-    let mut next=common::Client::start(home);
-    let path=home.join("demo").join("handoff.txt");
-    fs::write(&path,"old content").unwrap();
-    send(&mut leader,home,"handoff","UserPromptSubmit","apply_patch");
-    send(&mut next,home,"handoff","PreToolUse","apply_patch");
-    let owner=||serde_json::from_slice::<serde_json::Value>(&fs::read(endpoint(&dir)).unwrap()).unwrap()["pid"].as_u64().unwrap();
-    assert_eq!(owner(),leader.pid() as u64);
+fn concurrent_events_after_last_editor_exits_are_ignored() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    let dir = setup(home);
+    let editor = open_editor(home);
+    let mut clients: Vec<_> = (0..3).map(|_| common::Client::start(home)).collect();
+    patch(&mut clients[0], home, "live");
+    close_editor(editor);
+    wait_for_exit(&dir);
+    let barrier = std::sync::Barrier::new(clients.len());
+    std::thread::scope(|scope| {
+        for client in &mut clients {
+            let ready = &barrier;
+            scope.spawn(move || {
+                ready.wait();
+                send(client, home, "after-exit", "UserPromptSubmit", "apply_patch");
+                send(client, home, "after-exit", "PreToolUse", "apply_patch");
+            });
+        }
+    });
+    wait_for_exit(&dir);
+    let db = rusqlite::Connection::open(dir.join("history.sqlite")).unwrap();
+    let records: i64 = db.query_row("SELECT count(*) FROM turns", [], |r| r.get(0)).unwrap();
+    assert_eq!(records, 1);
+}
+
+#[test]
+fn second_connection_recovers_pending_patch_after_leader_is_killed() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    let dir = setup(home);
+    let editor = open_editor(home);
+    let mut leader = common::Client::start(home);
+    let mut next = common::Client::start(home);
+    let path = home.join("demo").join("handoff.txt");
+    fs::write(&path, "old content").unwrap();
+    send(
+        &mut leader,
+        home,
+        "handoff",
+        "UserPromptSubmit",
+        "apply_patch",
+    );
+    send(&mut next, home, "handoff", "PreToolUse", "apply_patch");
+    let owner = || {
+        serde_json::from_slice::<serde_json::Value>(&fs::read(endpoint(&dir)).unwrap()).unwrap()
+            ["pid"]
+            .as_u64()
+            .unwrap()
+    };
+    assert_eq!(owner(), leader.pid() as u64);
     drop(leader);
-    fs::write(&path,"new content").unwrap();
-    send(&mut next,home,"handoff","PostToolUse","apply_patch");
-    send(&mut next,home,"handoff","PostToolUse","apply_patch");
-    assert_eq!(owner(),next.pid() as u64);
-    let db=rusqlite::Connection::open(dir.join("history.sqlite")).unwrap();
-    let (n,prompt,before,after):(i64,String,Vec<u8>,Vec<u8>)=db.query_row(
-        "SELECT count(*), t.prompt, b.body, a.body FROM turns t, json_each(t.files) f
+    fs::write(&path, "new content").unwrap();
+    send(&mut next, home, "handoff", "PostToolUse", "apply_patch");
+    send(&mut next, home, "handoff", "PostToolUse", "apply_patch");
+    assert_eq!(owner(), next.pid() as u64);
+    let db = rusqlite::Connection::open(dir.join("history.sqlite")).unwrap();
+    let (n, prompt, before, after): (i64, String, Vec<u8>, Vec<u8>) = db
+        .query_row(
+            "SELECT count(*), t.prompt, b.body, a.body FROM turns t, json_each(t.files) f
          JOIN blobs b ON b.hash=json_extract(f.value,'$.before')
          JOIN blobs a ON a.hash=json_extract(f.value,'$.after') WHERE f.key='handoff.txt'",
-         [], |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).unwrap();
-    assert_eq!(n,1);
-    assert_eq!(prompt,"handoff");
-    assert_eq!(zstd::bulk::decompress(&before,1024).unwrap(),b"old content");
-    assert_eq!(zstd::bulk::decompress(&after,1024).unwrap(),b"new content");
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .unwrap();
+    assert_eq!(n, 1);
+    assert_eq!(prompt, "handoff");
+    assert_eq!(
+        zstd::bulk::decompress(&before, 1024).unwrap(),
+        b"old content"
+    );
+    assert_eq!(
+        zstd::bulk::decompress(&after, 1024).unwrap(),
+        b"new content"
+    );
     close_editor(editor);
     wait_for_exit(&dir);
 }
 
 #[test]
-fn clear_between_pre_and_takeover_cannot_resurrect_a_record(){
-    let temp=tempfile::tempdir().unwrap();
-    let home=temp.path();
-    let dir=setup(home);
-    let editor=open_editor(home);
-    let mut leader=common::Client::start(home);
-    let mut next=common::Client::start(home);
-    send(&mut leader,home,"cleared","PreToolUse","apply_patch");
-    let db=rusqlite::Connection::open(dir.join("history.sqlite")).unwrap();
-    db.execute("UPDATE capture_state SET epoch=epoch+1",[]).unwrap();
+fn clear_between_pre_and_takeover_cannot_resurrect_a_record() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    let dir = setup(home);
+    let editor = open_editor(home);
+    let mut leader = common::Client::start(home);
+    let mut next = common::Client::start(home);
+    send(&mut leader, home, "cleared", "PreToolUse", "apply_patch");
+    let db = rusqlite::Connection::open(dir.join("history.sqlite")).unwrap();
+    db.execute("UPDATE capture_state SET epoch=epoch+1", [])
+        .unwrap();
     drop(leader);
-    fs::write(home.join("demo/cleared.txt"),"after clear").unwrap();
-    send(&mut next,home,"cleared","PostToolUse","apply_patch");
-    assert_eq!(db.query_row("SELECT count(*) FROM turns",[],|r|r.get::<_,i64>(0)).unwrap(),0);
+    fs::write(home.join("demo/cleared.txt"), "after clear").unwrap();
+    send(&mut next, home, "cleared", "PostToolUse", "apply_patch");
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM turns", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
     close_editor(editor);
     wait_for_exit(&dir);
 }

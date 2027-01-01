@@ -33,7 +33,7 @@ fn error(id: &Value, code: i32, message: &str) -> Value {
     json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":message}})
 }
 
-fn reply(mut request: Value, channel: &str, router:&mut crate::pipe::Router) -> Option<Value> {
+fn reply(mut request: Value, channel: &str, router: &mut crate::pipe::Router) -> Option<Value> {
     let id = request.get("id")?.clone();
     let result = match request["method"].as_str()? {
         "initialize" => {
@@ -78,7 +78,7 @@ fn reply(mut request: Value, channel: &str, router:&mut crate::pipe::Router) -> 
 pub fn serve(mut input: impl BufRead, mut output: impl Write) -> Result<()> {
     let channel = std::env::var(CHANNEL)?;
     ensure!(!channel.is_empty(), "缺少 MCP 配对配置");
-    let mut router=crate::pipe::Router::new(&channel)?;
+    let mut router = crate::pipe::Router::new(&channel)?;
     let mut line = Vec::new();
     loop {
         line.clear();
@@ -107,15 +107,28 @@ pub fn serve(mut input: impl BufRead, mut output: impl Write) -> Result<()> {
 
 #[test]
 fn rejects_unknown_calls_and_does_not_advertise_channel_value() {
-    let mut router=crate::pipe::Router::new("lab-only").unwrap();
-    let list = reply(json!({"method":"tools/list","id":1}), "lab-only",&mut router).unwrap();
+    let mut router = crate::pipe::Router::new("lab-only").unwrap();
+    let list = reply(
+        json!({"method":"tools/list","id":1}),
+        "lab-only",
+        &mut router,
+    )
+    .unwrap();
     assert_eq!(list["result"]["tools"][0]["name"], TOOL);
     assert!(!list.to_string().contains("lab-only"));
-    assert!(reply(json!({"method":"notifications/initialized"}), "lab-only",&mut router).is_none());
+    assert!(reply(
+        json!({"method":"notifications/initialized"}),
+        "lab-only",
+        &mut router
+    )
+    .is_none());
     for (name, key) in [(TOOL, "other"), ("restore", "lab-only")] {
         let call = json!({"method":"tools/call","id":3,"params":{
             "name":name,"arguments":{"channel":key,"hook_event_name":"UserPromptSubmit"}
         }});
-        assert_eq!(reply(call, "lab-only",&mut router).unwrap()["error"]["code"], -32602);
+        assert_eq!(
+            reply(call, "lab-only", &mut router).unwrap()["error"]["code"],
+            -32602
+        );
     }
 }

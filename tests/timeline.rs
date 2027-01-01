@@ -14,11 +14,11 @@ fn plugin(home: &Path) -> Command {
     cmd
 }
 
-fn hook(client:&mut common::Client, root: &Path, event: &str, call: &str) {
+fn hook(client: &mut common::Client, root: &Path, event: &str, call: &str) {
     send_hook(client, root, event, call, "apply_patch");
 }
 
-fn send_hook(client:&mut common::Client, root: &Path, event: &str, call: &str, tool: &str) {
+fn send_hook(client: &mut common::Client, root: &Path, event: &str, call: &str, tool: &str) {
     let data = json!({"hook_event_name":event,"session_id":"s","turn_id":"t","tool_use_id":call,
         "cwd":root,"tool_name":tool,"prompt":"更新中文文件",
         "tool_input":{"command":"*** Begin Patch\n*** Update File: 中文.js\n*** Update File: other.js\n*** End Patch"}});
@@ -65,7 +65,7 @@ fn reply(reader: &mut impl BufRead, target: &str) -> Value {
 fn sidebar_and_hooks() {
     let temp = tempfile::tempdir().unwrap();
     let home = temp.path();
-    let mut client=common::Client::start(home);
+    let mut client = common::Client::start(home);
     let root = home.join("demo");
     fs::create_dir(&root).unwrap();
     let path = root.join("中文.js");
@@ -237,7 +237,7 @@ fn sidebar_and_hooks() {
 fn global_scope_exclusion_and_closed_window() {
     let temp = tempfile::tempdir().unwrap();
     let home = temp.path();
-    let mut client=common::Client::start(home);
+    let mut client = common::Client::start(home);
     let one = home.join("first");
     let two = home.join("second");
     for root in [&one, &two] {
@@ -340,7 +340,7 @@ fn global_scope_exclusion_and_closed_window() {
 fn remove_hooks_for_all_projects_and_reinstall_locally() {
     let temp = tempfile::tempdir().unwrap();
     let home = temp.path();
-    let mut client=common::Client::start(home);
+    let mut client = common::Client::start(home);
     let root = home.join("project");
     let data = home.join("AppData/Local/edit-timeline-winc");
     let config = home.join(".codex/hooks.json");
@@ -588,7 +588,7 @@ fn retention_settings_and_confirmed_clear() {
 fn shared_mcp_persists_only_changes_across_ui_windows() {
     let temp = tempfile::tempdir().unwrap();
     let home = temp.path();
-    let mut client=common::Client::start(home);
+    let mut client = common::Client::start(home);
     let root = home.join("demo");
     fs::create_dir(&root).unwrap();
     let open = || {

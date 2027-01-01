@@ -1,7 +1,7 @@
 mod capture;
 mod config;
-mod history;
 mod handoff;
+mod history;
 mod mcp;
 mod pipe;
 mod retention;
