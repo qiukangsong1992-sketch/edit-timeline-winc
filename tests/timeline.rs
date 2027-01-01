@@ -4,7 +4,7 @@ use std::{
     fs,
     io::{BufRead, BufReader, Write},
     path::Path,
-    process::{Command, Stdio},
+    process::{ChildStdout, Command, Stdio},
 };
 
 fn plugin(home: &Path) -> Command {
@@ -76,15 +76,24 @@ fn timeline_scrolls_without_page_controls_and_searches_unloaded_turns() {
     let mut reader = BufReader::new(child.stdout.take().unwrap());
     let page = json!({"page":"timeline","tab":42});
     let near = json!({"page":"timeline","tab":42,"nearEnd":true});
-    send(&mut input, "winc/initialize", json!({
-        "workspace":{"path":root},
-        "capabilities":{"events":["winc/scrolled"]}
-    }));
+    send(
+        &mut input,
+        "winc/initialize",
+        json!({
+            "workspace":{"path":root},
+            "capabilities":{"events":["winc/scrolled"]}
+        }),
+    );
     send(&mut input, "winc/pageOpened", page.clone());
     reply(&mut reader, "winc/render");
 
-    let key = root.canonicalize().unwrap().to_string_lossy().to_lowercase();
-    let dir = home.join("AppData/Local/edit-timeline-winc")
+    let key = root
+        .canonicalize()
+        .unwrap()
+        .to_string_lossy()
+        .to_lowercase();
+    let dir = home
+        .join("AppData/Local/edit-timeline-winc")
         .join(blake3::hash(key.as_bytes()).to_hex().as_str());
     let db = rusqlite::Connection::open(dir.join("history.sqlite")).unwrap();
     let insert = |start, end| {
@@ -100,12 +109,16 @@ fn timeline_scrolls_without_page_controls_and_searches_unloaded_turns() {
         let text = result.to_string();
         assert!(!text.contains("下一页") && !text.contains("上一页"));
         assert!(!text.contains("载入更早记录"));
-        let ids: Vec<_> = result["nodes"].as_array().unwrap().iter()
+        let ids: Vec<_> = result["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
             .filter_map(|node| node["children"].as_array())
             .flatten()
             .filter_map(|row| row["children"][0]["items"][0]["id"].as_str())
             .filter(|id| id.starts_with("open:t"))
-            .map(str::to_owned).collect();
+            .map(str::to_owned)
+            .collect();
         let expected: Vec<_> = (first..=last).map(|i| format!("open:t{i:04}")).collect();
         assert_eq!(ids, expected);
         text
@@ -125,7 +138,11 @@ fn timeline_scrolls_without_page_controls_and_searches_unloaded_turns() {
     ] {
         send(&mut input, "winc/scrolled", ignored);
     }
-    send(&mut input, "winc/change", json!({"id":"row:open:t0082","property":"expanded","item":"open:t0082","value":true}));
+    send(
+        &mut input,
+        "winc/change",
+        json!({"id":"row:open:t0082","property":"expanded","item":"open:t0082","value":true}),
+    );
     assert!(visible(&mut reader, 1, 100).contains("File0082.vue"));
     for last in [150, 200, 250, 300] {
         send(&mut input, "winc/scrolled", near.clone());
@@ -139,9 +156,17 @@ fn timeline_scrolls_without_page_controls_and_searches_unloaded_turns() {
     send(&mut input, "winc/click", json!({"id":"newer"}));
     assert!(visible(&mut reader, 51, 350).contains("File0082.vue"));
 
-    send(&mut input, "winc/input", json!({"id":"query","value":"FILE0357"}));
+    send(
+        &mut input,
+        "winc/input",
+        json!({"id":"query","value":"FILE0357"}),
+    );
     visible(&mut reader, 357, 357);
-    send(&mut input, "winc/input", json!({"id":"query","value":"任务0"}));
+    send(
+        &mut input,
+        "winc/input",
+        json!({"id":"query","value":"任务0"}),
+    );
     visible(&mut reader, 1, 100);
     send(&mut input, "winc/scrolled", near);
     visible(&mut reader, 1, 150);

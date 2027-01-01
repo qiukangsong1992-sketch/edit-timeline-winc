@@ -486,7 +486,8 @@ impl View {
                 // 只有宿主明确允许的大消息才能超过 1 MiB，Diff 等其他请求仍沿用原限制。
                 let caps = &args["capabilities"];
                 let render_limit = if msg["method"] == "winc/initialize" {
-                    caps["largeMessages"].as_array()
+                    caps["largeMessages"]
+                        .as_array()
                         .filter(|names| names.iter().any(|name| name == "winc/render"))
                         .and_then(|_| caps["limits"]["message"].as_u64())
                         .map(|bytes| bytes.min(4 * 1024 * 1024) as usize)
@@ -510,7 +511,9 @@ impl View {
             }
             "winc/scrolled" => {
                 // Winc 首次布局和追加后也会报告位置。非当前侧栏、设置页和末尾不再刷屏。
-                let Some(page) = &self.page else { return Ok(()) };
+                let Some(page) = &self.page else {
+                    return Ok(());
+                };
                 if args["page"] != page["page"]
                     || args["tab"] != page["tab"]
                     || args["nearEnd"] != true

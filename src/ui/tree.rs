@@ -25,7 +25,11 @@ pub(super) struct Window {
 
 impl Default for Window {
     fn default() -> Self {
-        Self { start: 0, len: INITIAL, more: false }
+        Self {
+            start: 0,
+            len: INITIAL,
+            more: false,
+        }
     }
 }
 
@@ -180,7 +184,7 @@ impl Tree {
         let before = history::text(db, &change.before)?;
         let after = history::text(db, &change.after)?;
         let value = line_counts(&before, &after);
-        if self.counts.len() >= 256 {
+        if self.counts.len() >= 2 * MAX_TURNS {
             self.counts.clear();
         }
         self.counts.insert(key, value.clone());
@@ -283,10 +287,15 @@ impl Tree {
 
         // 即使同时展开数百个回合，也不能超过 Winc 的 4096 个节点。
         // 只在展开很多回合时减小每组文件数，已展开的回合不强制收起。
-        let open_count = turns.iter().filter(|turn| {
-            self.expanded.get(&format!("open:{}", turn.id)).copied()
-                .unwrap_or(self.window.start == 0 && turn.id == turns[0].id)
-        }).count();
+        let open_count = turns
+            .iter()
+            .filter(|turn| {
+                self.expanded
+                    .get(&format!("open:{}", turn.id))
+                    .copied()
+                    .unwrap_or(self.window.start == 0 && turn.id == turns[0].id)
+            })
+            .count();
         self.file_step = FILES_PER_TURN.min(MAX_TURNS / open_count.max(1)).max(1);
 
         let mut rows = vec![];
@@ -370,14 +379,24 @@ mod tests {
     fn collapsed_turns_skip_stats_and_keep_their_own_state() {
         let db = Connection::open_in_memory().unwrap();
         let mut tree = Tree::default();
-        let records: Vec<_> = (0..MAX_TURNS).map(|n| Turn {
-            id: format!("{n:064}"),
-            time: Local::now().timestamp_millis(),
-            prompt: "测试".repeat(256),
-            files: (0..15).map(|i| (format!("src/{n}/{i}.js"), Change {
-                before: None, after: None
-            })).collect(),
-        }).collect();
+        let records: Vec<_> = (0..MAX_TURNS)
+            .map(|n| Turn {
+                id: format!("{n:064}"),
+                time: Local::now().timestamp_millis(),
+                prompt: "测试".repeat(256),
+                files: (0..15)
+                    .map(|i| {
+                        (
+                            format!("src/{n}/{i}.js"),
+                            Change {
+                                before: None,
+                                after: None,
+                            },
+                        )
+                    })
+                    .collect(),
+            })
+            .collect();
         let turns: Vec<_> = records.iter().collect();
         tree.expanded.insert(format!("open:{}", turns[0].id), false);
         tree.render(&db, &turns).unwrap();

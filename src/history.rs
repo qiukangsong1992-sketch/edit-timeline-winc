@@ -38,6 +38,8 @@ pub fn open(dir: &Path) -> Result<Connection> {
             id TEXT PRIMARY KEY, time INTEGER NOT NULL, prompt TEXT NOT NULL DEFAULT '',
             pinned INTEGER NOT NULL DEFAULT 0, files TEXT NOT NULL DEFAULT '{}'
         );
+        -- 直接按时间和 rowid 倒序读取当前区间，避免每次滚动都临时排序整个历史。
+        CREATE INDEX IF NOT EXISTS turns_visible_time ON turns(time) WHERE files!='{}';
         CREATE TABLE IF NOT EXISTS blobs (hash TEXT PRIMARY KEY, body BLOB NOT NULL);
         CREATE TABLE IF NOT EXISTS pending (id TEXT PRIMARY KEY, time INTEGER, files TEXT);
         CREATE TABLE IF NOT EXISTS done (id TEXT PRIMARY KEY, time INTEGER);
@@ -126,7 +128,10 @@ pub fn list_range(db: &Connection, query: &str, start: usize, limit: usize) -> R
         };
         if !key.is_empty() {
             if !turn.prompt.to_lowercase().contains(&key)
-                && !turn.files.keys().any(|path| path.to_lowercase().contains(&key))
+                && !turn
+                    .files
+                    .keys()
+                    .any(|path| path.to_lowercase().contains(&key))
             {
                 continue;
             }
