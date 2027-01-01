@@ -485,7 +485,11 @@ impl Collector {
             return Ok(false);
         }
         // 上个主进程可能已提交数据库，但还没确认回调就退出了。
-        if tx.query_row("SELECT EXISTS(SELECT 1 FROM done WHERE id=?)", [tool], |row| row.get::<_,bool>(0))? {
+        if tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM done WHERE id=?)",
+            [tool],
+            |row| row.get::<_, bool>(0),
+        )? {
             self.prompts.remove(id);
             return Ok(false);
         }

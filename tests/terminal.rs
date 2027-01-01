@@ -247,14 +247,22 @@ fn concurrent_events_after_last_editor_exits_are_ignored() {
             let ready = &barrier;
             scope.spawn(move || {
                 ready.wait();
-                send(client, home, "after-exit", "UserPromptSubmit", "apply_patch");
+                send(
+                    client,
+                    home,
+                    "after-exit",
+                    "UserPromptSubmit",
+                    "apply_patch",
+                );
                 send(client, home, "after-exit", "PreToolUse", "apply_patch");
             });
         }
     });
     wait_for_exit(&dir);
     let db = rusqlite::Connection::open(dir.join("history.sqlite")).unwrap();
-    let records: i64 = db.query_row("SELECT count(*) FROM turns", [], |r| r.get(0)).unwrap();
+    let records: i64 = db
+        .query_row("SELECT count(*) FROM turns", [], |r| r.get(0))
+        .unwrap();
     assert_eq!(records, 1);
 }
 

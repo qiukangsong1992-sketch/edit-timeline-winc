@@ -406,12 +406,15 @@ struct Receiver {
 impl Receiver {
     fn submit(&self, event: Value) -> Result<()> {
         let (reply, result) = mpsc::channel();
-        self.sender.send(Request { event, reply })
+        self.sender
+            .send(Request { event, reply })
             .map_err(|_| io::Error::from(ErrorKind::BrokenPipe))?;
-        result.recv_timeout(Duration::from_secs(4)).map_err(|err| match err {
-            mpsc::RecvTimeoutError::Timeout => io::Error::from(ErrorKind::TimedOut),
-            mpsc::RecvTimeoutError::Disconnected => io::Error::from(ErrorKind::BrokenPipe),
-        })?
+        result
+            .recv_timeout(Duration::from_secs(4))
+            .map_err(|err| match err {
+                mpsc::RecvTimeoutError::Timeout => io::Error::from(ErrorKind::TimedOut),
+                mpsc::RecvTimeoutError::Disconnected => io::Error::from(ErrorKind::BrokenPipe),
+            })?
     }
 
     fn start(
@@ -426,7 +429,13 @@ impl Receiver {
         let runtime = Builder::new_current_thread().enable_all().build()?;
         let worker = thread::spawn(move || {
             let result = runtime.block_on(listen(
-                dir, owner, mapping, editor, stopped, send.clone(), local,
+                dir,
+                owner,
+                mapping,
+                editor,
+                stopped,
+                send.clone(),
+                local,
             ));
             if let Err(error) = result {
                 let _ = send.send(Err(error));
