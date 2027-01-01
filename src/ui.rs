@@ -133,6 +133,7 @@ struct View {
     query: String,
     manual_scroll: bool,
     render_limit: Option<usize>,
+    reveal_request: Option<u64>,
     tree: tree::Tree,
     probe: Probe,
     show_guide: bool,
@@ -471,6 +472,16 @@ impl View {
     }
 
     fn handle(&mut self, msg: Value, tx: Sender<Value>) -> Result<()> {
+        if self.reveal_request.is_some() && msg["id"].as_u64() == self.reveal_request {
+            self.reveal_request = None;
+            if msg.get("error").is_some() && self.tree.window.waiting_for_scroll {
+                // 侧栏没有焦点时 Winc 可能拒绝定位，回到原范围，避免跳过记录。
+                self.tree.window.newer();
+                self.manual_scroll = true;
+                return self.render(&tx);
+            }
+            return Ok(());
+        }
         if let Some(error) = msg["error"]["message"].as_str() {
             return send("winc/notify", json!({"message":error}), None);
         }
@@ -509,6 +520,14 @@ impl View {
                 self.page = Some(args.clone());
                 self.probe.retry();
             }
+            "winc/pageResized" | "winc/pageMoved" => {
+                if let Some(page) = &mut self.page {
+                    if args["page"] == page["page"] && args["tab"] == page["tab"] {
+                        page["height"] = args["height"].clone();
+                    }
+                }
+                return Ok(());
+            }
             "winc/scrolled" => {
                 // Winc 首次布局和追加后也会报告位置。非当前侧栏、设置页和末尾不再刷屏。
                 let Some(page) = &self.page else {
@@ -516,16 +535,39 @@ impl View {
                 };
                 if args["page"] != page["page"]
                     || args["tab"] != page["tab"]
-                    || args["nearEnd"] != true
+                    || self.manual_scroll
                     || self.settings.is_some()
-                    || !self.tree.window.more
                 {
                     return Ok(());
                 }
+                if args["nearEnd"] == false {
+                    self.tree.window.waiting_for_scroll = false;
+                    return Ok(());
+                }
+                if args["nearEnd"] != true || !self.tree.window.more || self.tree.window.waiting_for_scroll {
+                    return Ok(());
+                }
+                let previous = self.tree.window.start;
                 self.tree.window.older();
+                // 快速滚动时 Winc 暂停自动锚定。等长替换后如果不校正，
+                // 同一个滚轮动作会连续收到 nearEnd，直接跳过多批记录。
+                if self.tree.window.start != previous {
+                    let anchor = self.tree.scroll_anchor(page["height"].as_f64().unwrap_or(700.0));
+                    self.render(&tx)?;
+                    if let Some(key) = anchor.filter(|key| self.tree.contains_row(key)) {
+                        self.tree.window.waiting_for_scroll = true;
+                        self.request += 1;
+                        self.reveal_request = Some(self.request);
+                        send("winc/reveal", json!({
+                            "page":args["page"],"tab":args["tab"],"id":format!("row:{key}")
+                        }), Some(self.request))?;
+                    }
+                    return Ok(());
+                }
             }
             "winc/pageClosed" => {
                 self.page = None;
+                self.reveal_request = None;
                 self.turns.clear();
                 self.tree.window = tree::Window::default();
                 self.tree.selected.clear();

@@ -150,6 +150,13 @@ fn timeline_scrolls_without_page_controls_and_searches_unloaded_turns() {
     }
     send(&mut input, "winc/scrolled", near.clone());
     assert!(visible(&mut reader, 51, 350).contains("载入较新记录"));
+    let anchor = reply(&mut reader, "winc/reveal");
+    assert!(anchor["id"].as_str().unwrap().starts_with("row:open:t"));
+    // 等长窗口移动后，布局再次报告接近底部时，不能连续跳过多个批次。
+    send(&mut input, "winc/scrolled", near.clone());
+    send(&mut input, "winc/click", json!({"id":"reload"}));
+    visible(&mut reader, 51, 350);
+    send(&mut input, "winc/scrolled", json!({"page":"timeline","tab":42,"nearEnd":false}));
     send(&mut input, "winc/scrolled", near.clone());
     visible(&mut reader, 101, 357);
     send(&mut input, "winc/scrolled", near.clone());

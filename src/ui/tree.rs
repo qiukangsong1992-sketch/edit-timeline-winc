@@ -21,6 +21,7 @@ pub(super) struct Window {
     pub start: usize,
     pub len: usize,
     pub more: bool,
+    pub waiting_for_scroll: bool,
 }
 
 impl Default for Window {
@@ -29,6 +30,7 @@ impl Default for Window {
             start: 0,
             len: INITIAL,
             more: false,
+            waiting_for_scroll: false,
         }
     }
 }
@@ -44,6 +46,7 @@ impl Window {
 
     pub fn newer(&mut self) {
         self.start = self.start.saturating_sub(BATCH);
+        self.waiting_for_scroll = false;
     }
 }
 
@@ -56,6 +59,7 @@ pub(super) struct Tree {
     // 不同回合可以同时展开，文件翻页互不影响。
     file_offsets: HashMap<String, usize>,
     file_step: usize,
+    row_ids: Vec<String>,
     targets: HashMap<String, Target>,
     // 只缓存可见行的统计结果，不保存解压后的正文。任一快照变化都会产生新的键。
     counts: HashMap<(Option<String>, Option<String>), String>,
@@ -195,7 +199,20 @@ impl Tree {
         self.targets.get(id)
     }
 
-    fn entry(&self, id: &str, mut item: Value) -> Value {
+    // Winc 距底部一屏时发出 nearEnd。用旧列表倒数约两屏的位置作锚点，
+    // 只在宿主未保留该行时把它移回视口，不改变焦点和选中状态。
+    pub fn scroll_anchor(&self, height: f64) -> Option<String> {
+        let rows = (2.0 * height / 28.0).floor() as usize;
+        let index = self.row_ids.len().checked_sub(rows.max(1))?;
+        self.row_ids.get(index).cloned()
+    }
+
+    pub fn contains_row(&self, id: &str) -> bool {
+        self.row_ids.iter().any(|row| row == id)
+    }
+
+    fn entry(&mut self, id: &str, mut item: Value) -> Value {
+        self.row_ids.push(id.to_owned());
         item["id"] = json!(id);
         json!({
             "type":"tree", "id":format!("row:{id}"),
@@ -276,6 +293,7 @@ impl Tree {
 
     pub fn render(&mut self, db: &Connection, turns: &[&Turn]) -> Result<Value> {
         self.targets.clear();
+        self.row_ids.clear();
         let today = Local::now().date_naive();
         let mut dated = Vec::new();
         for turn in turns {
