@@ -1,6 +1,6 @@
 # edit-timeline-codex · Winc
 
-> **Windows MCP 测试版**　从旧版升级后，请在时间线中启用 MCP，重启 Codex，核对 `/mcp` 和 `/hooks`。仅使用 MCP 工具 Hook，保留原数据目录和项目范围。开启全局采集后包括未在 Winc 打开的项目。此分支只用于测试。
+> **Windows MCP 测试版 beta.5。** 同一个 MCP 主进程处理所有项目，其他 Codex 连接转发事件。无需为每个项目启动采集进程。全局采集包含未在 Winc 中打开的项目，完全退出 Winc 后停止采集。
 
 在终端使用 Codex 时，你可以在 Winc 侧栏按对话回合查看改动。展开一个回合，就能看到当时的提示词和修改过的文件。点击文件名，即可在 Winc 原生 Diff 视图中对比这一回合修改前后的内容。
 
@@ -18,7 +18,7 @@
 
 ## 构建
 
-同一个 Rust 程序负责 Winc 界面、Codex stdio MCP 和按需启动的采集器。
+同一个 Rust 程序提供 Winc 界面和 Codex stdio MCP 两个入口，采集工作由 MCP 进程承担。
 
 Windows 工作流测试并生成 x64 和 ARM64 两份自包含测试 ZIP。
 

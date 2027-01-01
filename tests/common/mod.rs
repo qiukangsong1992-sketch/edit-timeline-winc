@@ -13,6 +13,11 @@ pub struct Client {
 }
 
 impl Client {
+    #[allow(dead_code)]
+    pub fn pid(&self) -> u32 {
+        self.child.id()
+    }
+
     pub fn start(home: &Path) -> Self {
         let mut child = Command::new(env!("CARGO_BIN_EXE_edit-timeline-winc"))
             .arg("mcp")

@@ -1,6 +1,7 @@
 mod capture;
 mod config;
 mod history;
+mod handoff;
 mod mcp;
 mod pipe;
 mod retention;
@@ -8,7 +9,6 @@ mod terminal;
 mod ui;
 
 use anyhow::{Context, Result};
-use serde_json::Value;
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::os::windows::fs::OpenOptionsExt;
@@ -65,37 +65,10 @@ fn last_window_releases_project() -> Result<()> {
     Ok(())
 }
 
-fn capture_event(event: Value) -> Result<()> {
-    if !capture::accepts(&event) {
-        return Ok(());
-    }
-    let path = Path::new(event["cwd"].as_str().context("缺少 cwd")?);
-    anyhow::ensure!(path.is_absolute(), "工作目录必须为绝对路径");
-    let cwd = path.canonicalize()?;
-
-    // 已打开的时间线仍可接收桌面端和外部终端的事件，不要求它们来自 Winc。
-    for root in cwd.ancestors() {
-        let dir = workspace(root)?;
-        if !project_open(&dir)? {
-            continue;
-        }
-        if !dir.join("enabled").is_file() && !config::global_dir()?.join("enabled").is_file() {
-            return Ok(());
-        }
-        let exclusions = config::exclusions()?;
-        if config::blocked(&cwd, &exclusions) {
-            return Ok(());
-        }
-        return pipe::forward(&dir, &serde_json::to_vec(&event)?, false);
-    }
-    terminal::dispatch(&cwd, event)
-}
-
 fn main() -> Result<()> {
     match std::env::args().nth(1).as_deref() {
         None => ui::run(),
         Some("mcp") => mcp::serve(io::stdin().lock(), io::stdout().lock()),
-        Some("terminal") => terminal::run(),
         // 升级前的 Codex 会话可能仍调用旧参数，不能把 Hook 输入发给界面。
         _ => Ok(()),
     }

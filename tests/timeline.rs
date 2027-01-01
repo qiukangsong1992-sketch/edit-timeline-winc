@@ -14,15 +14,15 @@ fn plugin(home: &Path) -> Command {
     cmd
 }
 
-fn hook(home: &Path, root: &Path, event: &str, call: &str) {
-    send_hook(home, root, event, call, "apply_patch");
+fn hook(client:&mut common::Client, root: &Path, event: &str, call: &str) {
+    send_hook(client, root, event, call, "apply_patch");
 }
 
-fn send_hook(home: &Path, root: &Path, event: &str, call: &str, tool: &str) {
+fn send_hook(client:&mut common::Client, root: &Path, event: &str, call: &str, tool: &str) {
     let data = json!({"hook_event_name":event,"session_id":"s","turn_id":"t","tool_use_id":call,
         "cwd":root,"tool_name":tool,"prompt":"更新中文文件",
         "tool_input":{"command":"*** Begin Patch\n*** Update File: 中文.js\n*** Update File: other.js\n*** End Patch"}});
-    common::Client::start(home).send(data);
+    client.send(data);
 }
 
 fn send(input: &mut impl Write, method: &str, args: Value) {
@@ -65,6 +65,7 @@ fn reply(reader: &mut impl BufRead, target: &str) -> Value {
 fn sidebar_and_hooks() {
     let temp = tempfile::tempdir().unwrap();
     let home = temp.path();
+    let mut client=common::Client::start(home);
     let root = home.join("demo");
     fs::create_dir(&root).unwrap();
     let path = root.join("中文.js");
@@ -130,13 +131,13 @@ fn sidebar_and_hooks() {
     let other = root.join("other.js");
     fs::write(&other, "unchanged").unwrap();
     fs::write(&path, "A").unwrap();
-    hook(home, &root, "UserPromptSubmit", "1");
+    hook(&mut client, &root, "UserPromptSubmit", "1");
     for (call, body) in [("1", "B"), ("2", "C")] {
-        hook(home, &root, "PreToolUse", call);
+        hook(&mut client, &root, "PreToolUse", call);
         fs::write(&path, body).unwrap();
         fs::write(&other, "new content").unwrap();
-        hook(home, &root, "PostToolUse", call);
-        hook(home, &root, "PostToolUse", call);
+        hook(&mut client, &root, "PostToolUse", call);
+        hook(&mut client, &root, "PostToolUse", call);
     }
     send(&mut input, "winc/click", json!({"id":"reload"}));
     let page = reply(&mut reader, "winc/render");
@@ -236,6 +237,7 @@ fn sidebar_and_hooks() {
 fn global_scope_exclusion_and_closed_window() {
     let temp = tempfile::tempdir().unwrap();
     let home = temp.path();
+    let mut client=common::Client::start(home);
     let one = home.join("first");
     let two = home.join("second");
     for root in [&one, &two] {
@@ -292,10 +294,10 @@ fn global_scope_exclusion_and_closed_window() {
         .to_string()
         .contains("Hook 已排除"));
 
-    let change = |root: &Path, id: &str, content: &str| {
-        hook(home, root, "PreToolUse", id);
+    let mut change = |root: &Path, id: &str, content: &str| {
+        hook(&mut client, root, "PreToolUse", id);
         fs::write(root.join("中文.js"), content).unwrap();
-        hook(home, root, "PostToolUse", id);
+        hook(&mut client, root, "PostToolUse", id);
     };
     change(&one, "switched", "B");
     change(&two, "blocked", "B");
@@ -338,6 +340,7 @@ fn global_scope_exclusion_and_closed_window() {
 fn remove_hooks_for_all_projects_and_reinstall_locally() {
     let temp = tempfile::tempdir().unwrap();
     let home = temp.path();
+    let mut client=common::Client::start(home);
     let root = home.join("project");
     let data = home.join("AppData/Local/edit-timeline-winc");
     let config = home.join(".codex/hooks.json");
@@ -379,9 +382,9 @@ fn remove_hooks_for_all_projects_and_reinstall_locally() {
     }
     let file = root.join("中文.js");
     fs::write(&file, "A").unwrap();
-    hook(home, &root, "PreToolUse", "record");
+    hook(&mut client, &root, "PreToolUse", "record");
     fs::write(&file, "B").unwrap();
-    hook(home, &root, "PostToolUse", "record");
+    hook(&mut client, &root, "PostToolUse", "record");
     // 重新打开插件读取已保存的历史，避免保存时的异步刷新与后续确认事件交错。
     send(&mut input, "winc/exit", json!({}));
     assert!(child.wait().unwrap().success());
@@ -460,9 +463,9 @@ fn remove_hooks_for_all_projects_and_reinstall_locally() {
         .all(|entry| !entry.path().join("enabled").exists()));
 
     // 已运行的 Codex 可能仍发送旧命令。确认移除后它们不能写入新快照。
-    hook(home, &root, "PreToolUse", "stale");
+    hook(&mut client, &root, "PreToolUse", "stale");
     fs::write(&file, "C").unwrap();
-    hook(home, &root, "PostToolUse", "stale");
+    hook(&mut client, &root, "PostToolUse", "stale");
     let db = fs::read_dir(&data)
         .unwrap()
         .flatten()
@@ -582,9 +585,10 @@ fn retention_settings_and_confirmed_clear() {
 }
 
 #[test]
-fn pipe_only_persists_changed_files_and_second_window_takes_over() {
+fn shared_mcp_persists_only_changes_across_ui_windows() {
     let temp = tempfile::tempdir().unwrap();
     let home = temp.path();
+    let mut client=common::Client::start(home);
     let root = home.join("demo");
     fs::create_dir(&root).unwrap();
     let open = || {
@@ -647,40 +651,40 @@ fn pipe_only_persists_changed_files_and_second_window_takes_over() {
     fs::write(root.join("中文.js"), "old").unwrap();
     fs::write(root.join("other.js"), "other").unwrap();
     let baseline = size();
-    send_hook(home, &root, "PreToolUse", "read", "Bash");
+    send_hook(&mut client, &root, "PreToolUse", "read", "Bash");
     assert_eq!(count(), (0, 0, 0));
     // 即使终端命令改了目标文件，也必须忽略整个工具调用。
     fs::write(root.join("中文.js"), "shell edit").unwrap();
-    send_hook(home, &root, "PostToolUse", "read", "Bash");
+    send_hook(&mut client, &root, "PostToolUse", "read", "Bash");
     assert_eq!(count(), (0, 0, 0));
     assert_eq!(size(), baseline);
     println!(
         "unrelated shell change: {} bytes database growth",
         size() - baseline
     );
-    hook(home, &root, "PreToolUse", "write");
+    hook(&mut client, &root, "PreToolUse", "write");
     fs::write(root.join("中文.js"), "only one change").unwrap();
     fs::write(root.join("5.txt"), "not part of the patch").unwrap();
-    hook(home, &root, "PostToolUse", "write");
+    hook(&mut client, &root, "PostToolUse", "write");
     assert_eq!(count(), (2, 0, 1));
     println!(
         "897 unrelated files, one edit: {} bytes growth, 2 snapshots",
         size() - baseline
     );
 
-    // 当前接收端退出后，另一个窗口接管。跨窗口丢失起点的操作不能被当成新增文件。
-    hook(home, &root, "PreToolUse", "interrupted");
+    // 第一个界面关闭不影响同一 MCP 进程中的缓存；没有实际变化时不入库。
+    hook(&mut client, &root, "PreToolUse", "interrupted");
     send(&mut input, "winc/exit", json!({}));
     assert!(first.wait().unwrap().success());
-    hook(home, &root, "PostToolUse", "interrupted");
+    hook(&mut client, &root, "PostToolUse", "interrupted");
     assert_eq!(count(), (2, 0, 1));
-    hook(home, &root, "PreToolUse", "next");
+    hook(&mut client, &root, "PreToolUse", "next");
     fs::write(root.join("other.js"), "second edit").unwrap();
-    hook(home, &root, "PostToolUse", "next");
+    hook(&mut client, &root, "PostToolUse", "next");
     assert_eq!(count(), (4, 0, 1));
     send(&mut second_input, "winc/exit", json!({}));
     assert!(second.wait().unwrap().success());
     assert!(!dir.join("endpoint.json").exists());
-    hook(home, &root, "PreToolUse", "closed");
+    hook(&mut client, &root, "PreToolUse", "closed");
     assert_eq!(count(), (4, 0, 1));
 }

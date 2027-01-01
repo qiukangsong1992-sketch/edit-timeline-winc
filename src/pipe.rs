@@ -1,10 +1,13 @@
-use crate::{capture::Collector, config, data_dir, history, retention::Limits};
+//! 同一用户、同一安装的 MCP 连接共享一把主锁和一条命名管道。
+//! 所有请求（包括主进程自身的请求）都由同一个工作线程串行处理。
+use crate::{capture, config, data_dir, handoff::{self, Journal,Projects}, history, retention::Limits, terminal};
+use std::{collections::BTreeMap, os::windows::io::OwnedHandle};
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
     fs::{self, File, TryLockError},
-    io::{ErrorKind, Write},
+    io::{self,ErrorKind, Write},
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -17,7 +20,7 @@ use tempfile::NamedTempFile;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::windows::named_pipe::{ClientOptions, NamedPipeServer, ServerOptions},
-    runtime::Builder,
+    runtime::{Builder,Runtime},
     sync::oneshot,
     time::{sleep, timeout},
 };
@@ -26,6 +29,7 @@ pub const MAX_INPUT: usize = 8 * 1024 * 1024;
 
 #[derive(Serialize, Deserialize)]
 struct Endpoint {
+    pid:u32,
     name: [u8; 16],
     server: [u8; 32],
     client: [u8; 32],
@@ -34,6 +38,7 @@ struct Endpoint {
 impl Endpoint {
     fn new() -> Result<Self> {
         let mut ep = Self {
+            pid:std::process::id(),
             name: [0; 16],
             server: [0; 32],
             client: [0; 32],
@@ -52,34 +57,97 @@ impl Endpoint {
     }
 }
 
-// Hook 只向当前用户目录登记的本机管道发送数据，双方核对本次启动的随机凭据。
-pub fn forward(dir: &Path, data: &[u8], starting: bool) -> Result<()> {
-    ensure!(data.len() <= MAX_INPUT, "Hook 输入过大");
-    let runtime = Builder::new_current_thread().enable_all().build()?;
-    runtime.block_on(async {
-        // 预留 Codex 启动命令解释器、回收进程的时间。超时后插件放弃本次回调。
-        timeout(Duration::from_secs(4), async {
-            let mut attempts = 0;
-            let (mut pipe, ep) = loop {
-                let registered = fs::read(dir.join("endpoint.json"));
-                if let Ok(raw) = registered {
-                    let ep: Endpoint = serde_json::from_slice(&raw)?;
-                    match ClientOptions::new().open(ep.path()) {
-                        Ok(pipe) => break (pipe, ep),
-                        Err(e)
-                            if e.kind() == ErrorKind::NotFound || e.raw_os_error() == Some(231) => {
-                        }
-                        Err(e) => return Err(e.into()),
-                    }
+pub struct Router {
+    dir: PathBuf,
+    mapping: Arc<OwnedHandle>,
+    runtime:Runtime,
+    leader:Option<Receiver>,
+}
+
+impl Router {
+    pub fn new(channel:&str) -> Result<Self> {
+        let login=terminal::logon_id().context("无法确认登录会话")?;
+        let base=data_dir()?;
+        let scope=capture::digest(format!("v1\0{login:?}\0{}\0{channel}", crate::project_id(&base)).as_bytes());
+        Ok(Self{
+            dir:base.join(format!("mcp-{scope}")),
+            mapping:Arc::new(handoff::open(&scope)?),
+            runtime:Builder::new_current_thread().enable_all().build()?,
+            leader:None,
+        })
+    }
+
+    fn elect(&mut self, root:&Path)->Result<bool>{
+        if self.leader.as_ref().is_some_and(|l| !l.worker.is_finished()){
+            return Ok(true);
+        }
+        self.leader=None;
+        fs::create_dir_all(&self.dir)?;
+        let file=File::options().create(true).truncate(false).write(true)
+            .open(self.dir.join("owner.lock"))?;
+        match file.try_lock(){
+            Err(TryLockError::WouldBlock)=>return Ok(true),
+            Err(TryLockError::Error(e))=>return Err(e.into()),
+            Ok(())=>{}
+        }
+        let editor=terminal::running_editor();
+        if editor.is_none() && !crate::project_open(&crate::workspace(root)?)? {
+            // 上一位主进程异常结束，同时 Winc 已退出，不能跨窗口恢复旧补丁。
+            Journal::attach(&self.mapping,file)?.clear();
+            return Ok(false);
+        }
+        self.leader=Some(Receiver::start(self.dir.clone(),file,self.mapping.clone(),editor)?);
+        Ok(true)
+    }
+
+    pub fn dispatch(&mut self,event:Value)->Result<()>{
+        let path=Path::new(event["cwd"].as_str().context("缺少 cwd")?);
+        ensure!(path.is_absolute(),"工作目录必须为绝对路径");
+        let cwd=path.canonicalize()?;
+        let Some(root)=terminal::enabled_root(&cwd)? else{return Ok(())};
+        let data=serde_json::to_vec(&event)?;
+        ensure!(data.len()<=MAX_INPUT,"Hook 输入过大");
+        for attempt in 0..2{
+            if !self.elect(&root)? {return Ok(())}
+            let result=self.runtime.block_on(forward(&self.dir,&data));
+            match &result {
+                Err(e) if attempt==0 && e.downcast_ref::<io::Error>().is_some_and(|err|
+                    matches!(err.kind(),ErrorKind::BrokenPipe|ErrorKind::UnexpectedEof|
+                    ErrorKind::NotFound|ErrorKind::ConnectionReset|ErrorKind::ConnectionAborted))=>{
+                    // 主进程在应答前退出。重新竞争一次，已提交的操作由 done 表去重。
+                    thread::sleep(Duration::from_millis(10));
                 }
-                // 主窗口刚关闭或前一次扫描尚未完成，给接管窗口留出时间。
-                attempts += 1;
-                ensure!(attempts <= 50, "接收端未能及时启动");
-                if !starting && !crate::project_open(dir)? && !crate::terminal::listening(dir)? {
-                    return Ok(());
+                _=>return result,
+            }
+        }
+        unreachable!()
+    }
+}
+
+async fn forward(dir:&Path,data:&[u8])->Result<()>{
+    timeout(Duration::from_secs(4),async{
+        let mut attempts=0;
+        let (mut pipe,ep)=loop{
+            let registered=fs::read(dir.join("endpoint.json"));
+            if let Ok(raw)=registered{
+                let ep:Endpoint=serde_json::from_slice(&raw)?;
+                match ClientOptions::new().open(ep.path()){
+                    Ok(pipe)=>break (pipe,ep),
+                    Err(e) if e.kind()==ErrorKind::NotFound || e.raw_os_error()==Some(231)=>{}
+                    Err(e)=>return Err(e.into()),
                 }
-                sleep(Duration::from_millis(30)).await;
-            };
+            }
+            // 等待并发选出的主进程发布管道。若锁已经空闲，立即返回重选。
+            attempts+=1;
+            if attempts==3{
+                let lock=File::options().write(true).open(dir.join("owner.lock"))?;
+                if lock.try_lock().is_ok(){
+                    return Err(io::Error::from(ErrorKind::NotFound).into())
+                }
+            }
+            ensure!(attempts<=125,"等待共享采集器超时");
+            sleep(Duration::from_millis(15)).await;
+        };
             let mut greeting = [0; 32];
             pipe.read_exact(&mut greeting).await?;
             ensure!(greeting == ep.server, "接收端身份不匹配");
@@ -94,7 +162,6 @@ pub fn forward(dir: &Path, data: &[u8], starting: bool) -> Result<()> {
         })
         .await
         .context("等待时间线响应超时")?
-    })
 }
 
 async fn receive(pipe: &mut NamedPipeServer, ep: &Endpoint) -> Result<Value> {
@@ -109,29 +176,53 @@ async fn receive(pipe: &mut NamedPipeServer, ep: &Endpoint) -> Result<Value> {
     Ok(serde_json::from_slice(&raw)?)
 }
 
-fn handle(
-    collector: &mut Collector,
-    db: &mut rusqlite::Connection,
-    root: &Path,
-    dir: &Path,
-    event: &Value,
-) -> Result<()> {
-    if !crate::capture::accepts(event) {
-        return Ok(());
+// 每个项目独立一个 Collector。共享进程最多缓存 64 MiB 压缩正文，
+// 优先释放已经入库的历史正文，未完成的补丁不能被逐出。
+struct Hub {
+    projects:Projects,
+    connections:BTreeMap<String,rusqlite::Connection>,
+    stopped:Arc<AtomicBool>,
+    manual_only:bool,
+}
+
+impl Hub {
+    fn handle(&mut self,event:&Value)->Result<()>{
+        if !capture::accepts(event) || self.stopped.load(Ordering::Relaxed){return Ok(())}
+        let cwd=Path::new(event["cwd"].as_str().context("缺少 cwd")?).canonicalize()?;
+        let Some(root)=terminal::enabled_root(&cwd)? else{return Ok(())};
+        let key=crate::project_id(&root);
+        let dir=data_dir()?.join(&key);
+        if self.manual_only && !crate::project_open(&dir)? {return Ok(())}
+        // 没有起点的结束事件不打开数据库或生成记录。
+        if event["hook_event_name"]=="PostToolUse" && !self.projects.contains_key(&key){return Ok(())}
+        if !self.connections.contains_key(&key){
+            self.connections.insert(key.clone(),history::open(&dir)?);
+        }
+        let db=self.connections.get_mut(&key).unwrap();
+        let excluded=config::exclusions()?;
+        let limits=Limits::load(&data_dir()?)?;
+        if self.projects.values().map(|p|p.memory()).sum::<usize>()>48*capture::LIMIT{
+            for project in self.projects.values_mut(){project.trim_recent();}
+        }
+        let other_bytes=self.projects.iter().filter(|(id,_)|**id!=key).map(|(_,project)|project.memory()).sum();
+        let collector=self.projects.entry(key.clone()).or_default();
+        collector.stopped=self.stopped.clone();
+        collector.other_bytes=other_bytes;
+        if collector.record(db,&root,&cwd,event,&excluded,limits)? {
+            fs::write(dir.join("updated"),b"1")?;
+        }
+        Ok(())
     }
-    let cwd = Path::new(event["cwd"].as_str().context("缺少 cwd")?).canonicalize()?;
-    ensure!(cwd.starts_with(root), "事件不属于当前项目");
-    let excluded = config::exclusions()?;
-    if config::blocked(&cwd, &excluded)
-        || (!dir.join("enabled").is_file() && !config::global_dir()?.join("enabled").is_file())
-    {
-        return Ok(());
+
+    fn expire(&mut self) -> Result<()>{
+        for (key,collector) in &mut self.projects {
+            if let Some(db)=self.connections.get(key){collector.expire(db)?;}
+            else {collector.expire_memory();}
+        }
+        self.projects.retain(|_,c|c.has_cached_data());
+        self.connections.retain(|key,_|self.projects.contains_key(key));
+        Ok(())
     }
-    let limits = Limits::load(&data_dir()?)?;
-    if collector.record(db, root, &cwd, event, &excluded, limits)? {
-        fs::write(dir.join("updated"), b"1")?;
-    }
-    Ok(())
 }
 
 struct Registration(PathBuf);
@@ -142,42 +233,29 @@ impl Drop for Registration {
     }
 }
 
-pub async fn listen_terminal(root: PathBuf, dir: PathBuf, stopped: Arc<AtomicBool>) -> Result<()> {
-    listen(root, dir, stopped, None).await
-}
-
 async fn listen(
-    root: PathBuf,
-    dir: PathBuf,
-    stopped: Arc<AtomicBool>,
-    ready: Option<mpsc::Sender<Result<()>>>,
-) -> Result<()> {
-    let owner = File::options()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(dir.join("pipe.lock"))?;
-    let automatic = ready.is_none();
-    let mut ready = ready;
-    loop {
-        match owner.try_lock() {
-            Ok(()) => break,
-            // 首条消息并发到达时，只允许一个自动采集器持有项目的管道。
-            Err(TryLockError::WouldBlock) if automatic => return Ok(()),
-            Err(TryLockError::WouldBlock) => {
-                if let Some(sender) = ready.take() {
-                    let _ = sender.send(Ok(()));
-                }
-                sleep(Duration::from_millis(400)).await;
-            }
-            Err(TryLockError::Error(e)) => return Err(e.into()),
+    dir:PathBuf,
+    owner:File,
+    mapping:Arc<OwnedHandle>,
+    editor:Option<OwnedHandle>,
+    stopped:Arc<AtomicBool>,
+    ready:mpsc::Sender<Result<()>>,
+)->Result<()>{
+    let mut journal=Journal::attach(&mapping,owner)?;
+    let mut projects=journal.load().unwrap_or_else(|_| {
+        journal.clear();
+        Projects::new()
+    });
+    for state in projects.values_mut(){state.expire_memory();}
+    let manual_only=editor.is_none();
+    let mut hub=Hub{projects,connections:BTreeMap::new(),stopped:stopped.clone(),manual_only};
+    let closed=editor.map(|editor|terminal::watch_editor(editor,stopped)).transpose()?;
+    let mut exit=Box::pin(async move {
+        match closed {
+            Some(rx)=>{let _=rx.await;}
+            None=>std::future::pending::<()>().await,
         }
-    }
-
-    // 同项目的多个窗口共用一个接收端，避免前后两次回调分发给不同的内存缓存。
-    let mut db = history::open(&dir)?;
-    let mut collector = Collector::default();
-    collector.stopped = stopped;
+    });
     let ep = Endpoint::new()?;
     let mut pipe = ServerOptions::new()
         .first_pipe_instance(true)
@@ -189,83 +267,64 @@ async fn listen(
     let path = dir.join("endpoint.json");
     file.persist(&path)?;
     let _registration = Registration(path);
-    if let Some(sender) = ready {
-        let _ = sender.send(Ok(()));
-    }
+    let _=ready.send(Ok(()));
 
-    // 独立采集器只保留到待处理补丁和提示词的最长缓存期限。闲置退出后由下次 Hook 唤起。
-    let mut last_event = tokio::time::Instant::now();
+    let mut cleanup=tokio::time::interval(Duration::from_secs(60));
+    cleanup.tick().await;
     loop {
         tokio::select! {
-            connected = pipe.connect() => connected?,
-            _ = tokio::time::sleep_until(last_event + Duration::from_secs(1800)), if automatic => return Ok(()),
-            _ = sleep(Duration::from_secs(60)), if collector.has_cached_data() => {
-                collector.expire(&db)?;
+            biased;
+            _ = &mut exit => {
+                journal.clear();
+                return Ok(());
+            }
+            _ = cleanup.tick(), if !hub.projects.is_empty() => {
+                hub.expire()?;
+                journal.save(&hub.projects)?;
                 continue;
             }
+            connected = pipe.connect() => connected?,
         }
-        if let Ok(Ok(event)) = timeout(Duration::from_secs(2), receive(&mut pipe, &ep)).await {
-            last_event = tokio::time::Instant::now();
-            let result = handle(&mut collector, &mut db, &root, &dir, &event);
-            if let Err(e) = &result {
-                eprintln!("edit-timeline-codex · {e:#}");
-            }
-            // 客户端确认收到响应后再断开，否则 Windows 可能丢掉尚未读取的字节。
-            let _ = timeout(Duration::from_secs(1), async {
+        if let Ok(Ok(event))=timeout(Duration::from_secs(2),receive(&mut pipe,&ep)).await{
+            let result=hub.handle(&event).and_then(|_|journal.save(&hub.projects));
+            if let Err(e)=&result {eprintln!("edit-timeline-codex · {e:#}");}
+            let _=timeout(Duration::from_secs(1),async{
                 pipe.write_u8(u8::from(result.is_ok())).await?;
                 pipe.read_u8().await
-            })
-            .await;
+            }).await;
         }
-        let _ = pipe.disconnect();
+        let _=pipe.disconnect();
     }
 }
 
-pub struct Receiver {
-    stopped: Arc<AtomicBool>,
-    stop: Option<oneshot::Sender<()>>,
-    worker: Option<thread::JoinHandle<()>>,
+struct Receiver{
+    stop:Option<oneshot::Sender<()>>,
+    worker:thread::JoinHandle<()>,
 }
 
-impl Receiver {
-    pub fn start(root: &Path, dir: &Path) -> Result<Self> {
-        let root = root.to_owned();
-        let dir = dir.to_owned();
-        let (send, ready) = mpsc::channel();
-        let (stop, exit) = oneshot::channel();
-        let stopped = Arc::new(AtomicBool::new(false));
-        let flag = stopped.clone();
-        let runtime = Builder::new_current_thread().enable_all().build()?;
-        let worker = thread::spawn(move || {
+impl Receiver{
+    fn start(dir:PathBuf,owner:File,mapping:Arc<OwnedHandle>,editor:Option<OwnedHandle>)->Result<Self>{
+        let (send,ready)=mpsc::channel();
+        let (stop,exit)=oneshot::channel();
+        let stopped=Arc::new(AtomicBool::new(false));
+        let runtime=Builder::new_current_thread().enable_all().build()?;
+        let worker=thread::spawn(move||{
             runtime.block_on(async {
                 tokio::select! {
-                    _ = exit => {},
-                    result = listen(root,dir,flag,Some(send.clone())) => {
-                        if let Err(error) = result {
-                            eprintln!("edit-timeline-codex · 接收端已停止 · {error:#}");
-                            let _ = send.send(Err(error));
-                        }
+                    _=exit=>{}
+                    result=listen(dir,owner,mapping,editor,stopped,send.clone())=>{
+                        if let Err(e)=result{let _=send.send(Err(e));}
                     }
                 }
-            });
+            })
         });
         ready.recv()??;
-        Ok(Self {
-            stopped,
-            stop: Some(stop),
-            worker: Some(worker),
-        })
+        Ok(Self{stop:Some(stop),worker})
     }
 }
 
-impl Drop for Receiver {
-    fn drop(&mut self) {
-        self.stopped.store(true, Ordering::Relaxed);
-        if let Some(stop) = self.stop.take() {
-            let _ = stop.send(());
-        }
-        if let Some(worker) = self.worker.take() {
-            let _ = worker.join();
-        }
+impl Drop for Receiver{
+    fn drop(&mut self){
+        if let Some(stop)=self.stop.take(){let _=stop.send(());}
     }
 }

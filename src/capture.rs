@@ -2,6 +2,7 @@ use crate::config::{self, Exclusions};
 use crate::history::{self, Change, Changes};
 use anyhow::{ensure, Context, Result};
 use rusqlite::{params, Connection};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
@@ -12,7 +13,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
         Arc,
     },
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 pub const LIMIT: usize = 1024 * 1024;
@@ -220,13 +221,13 @@ fn read_targets(
                 .compress(&bytes)?
                 .into_boxed_slice();
             // 限额优先留给正在处理的补丁，不让可复用缓存挤占本次需要的空间。
-            if cache.bytes + body.len() > 64 * LIMIT && !cache.recent.is_empty() {
+            if cache.other_bytes + cache.bytes + body.len() > 64 * LIMIT && !cache.recent.is_empty() {
                 cache.recent.clear();
                 let keep: BTreeSet<_> = index.values().chain(old.values()).collect();
                 cache.release_except(&keep);
             }
             ensure!(
-                cache.bytes + body.len() <= 64 * LIMIT,
+                cache.other_bytes + cache.bytes + body.len() <= 64 * LIMIT,
                 "临时快照超过 64 MiB，已放弃本次记录"
             );
             cache.bytes += body.len();
@@ -237,27 +238,64 @@ fn read_targets(
     Ok(index)
 }
 
+#[derive(Serialize, Deserialize)]
 struct Pending {
-    created: Instant,
+    created: SystemTime,
     before: Index,
     selected: BTreeSet<String>,
     exclusions: Exclusions,
 }
 
-// 同一工作区只有一个接收端。多个并行命令可以共用相同内容的压缩快照。
-#[derive(Default)]
+// 每个项目单独保存事件和正文，跨项目只共享内存额度。
+#[derive(Default, Serialize, Deserialize)]
 pub struct Collector {
     pending: BTreeMap<String, Pending>,
+    #[serde(skip)]
     bodies: BTreeMap<String, Box<[u8]>>,
     // 只给最近补丁的结束状态续期。索引和进行中的补丁共用 bodies，不复制正文。
+    #[serde(skip)]
     recent: VecDeque<(String, Instant)>,
-    prompts: BTreeMap<String, (String, Instant)>,
+    prompts: BTreeMap<String, (String, SystemTime)>,
+    #[serde(skip)]
     bytes: usize,
+    #[serde(skip)]
+    pub other_bytes: usize,
     epoch: i64,
+    #[serde(skip)]
     pub stopped: Arc<AtomicBool>,
 }
 
 impl Collector {
+    // 接管只需正在修改的文件和还没落库的提示词，已提交的正文由 SQLite 保存。
+    pub fn in_flight(&self) -> bool {
+        !self.pending.is_empty() || !self.prompts.is_empty()
+    }
+
+    pub fn pending_hashes(&self) -> BTreeSet<String> {
+        self.pending.values().flat_map(|p| p.before.values().cloned()).collect()
+    }
+
+    pub fn compressed(&self, hash: &str) -> &[u8] {
+        &self.bodies[hash]
+    }
+
+    pub fn recover(&mut self, hash: String, body: &[u8]) -> Result<()> {
+        let plain = zstd::bulk::decompress(body, LIMIT)?;
+        ensure!(digest(&plain) == hash, "接管快照校验失败");
+        self.bytes += body.len();
+        self.bodies.insert(hash, body.into());
+        Ok(())
+    }
+
+    pub fn trim_recent(&mut self) {
+        self.recent.clear();
+        self.release_except(&BTreeSet::new());
+    }
+
+    pub fn memory(&self) -> usize {
+        self.bytes
+    }
+
     fn release_except(&mut self, in_use: &BTreeSet<&String>) {
         let keep: BTreeSet<_> = self
             .pending
@@ -303,14 +341,18 @@ impl Collector {
             self.prompts.clear();
             self.epoch = epoch;
         }
+        self.expire_memory();
+        Ok(())
+    }
+
+    pub fn expire_memory(&mut self) {
         self.recent
             .retain(|(_, at)| at.elapsed() < Duration::from_secs(300));
         self.prompts
-            .retain(|_, (_, at)| at.elapsed() < Duration::from_secs(1800));
+            .retain(|_, (_, at)| at.elapsed().is_ok_and(|age| age < Duration::from_secs(1800)));
         self.pending
-            .retain(|_, p| p.created.elapsed() < Duration::from_secs(1800));
+            .retain(|_, p| p.created.elapsed().is_ok_and(|age| age < Duration::from_secs(1800)));
         self.release_except(&BTreeSet::new());
-        Ok(())
     }
 
     pub fn record(
@@ -341,7 +383,7 @@ impl Collector {
                 .take(4096)
                 .collect();
             // 没有实际文件修改的回合不写入提示词。
-            self.prompts.insert(id, (prompt, Instant::now()));
+            self.prompts.insert(id, (prompt, SystemTime::now()));
             if self.prompts.len() > 64 {
                 let oldest = self
                     .prompts
@@ -377,7 +419,7 @@ impl Collector {
                     self.pending.insert(
                         tool,
                         Pending {
-                            created: Instant::now(),
+                            created: SystemTime::now(),
                             before,
                             selected,
                             exclusions: exclusions.clone(),

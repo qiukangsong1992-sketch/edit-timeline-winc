@@ -81,7 +81,6 @@ struct Project {
     dir: PathBuf,
     db: Connection,
     _watch: RecommendedWatcher,
-    _receiver: crate::pipe::Receiver,
     _window: std::fs::File,
 }
 
@@ -91,7 +90,6 @@ impl Project {
         let dir = workspace(&root)?;
         let db = history::open(&dir)?;
         let window = crate::hold_project(&dir)?;
-        let receiver = crate::pipe::Receiver::start(&root, &dir)?;
         // 只监听本插件的更新信号，空闲时不轮询项目和数据库。
         let shared = crate::data_dir()?.join("updated");
         let mut watch =
@@ -118,7 +116,6 @@ impl Project {
             dir,
             db,
             _watch: watch,
-            _receiver: receiver,
             _window: window,
         })
     }
