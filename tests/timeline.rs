@@ -116,7 +116,11 @@ fn timeline_scrolls_without_page_controls_and_searches_unloaded_turns() {
             .filter_map(|node| node["children"].as_array())
             .flatten()
             .flat_map(|row| {
-                let tree = if row["type"] == "tree" { row } else { &row["children"][0] };
+                let tree = if row["type"] == "tree" {
+                    row
+                } else {
+                    &row["children"][0]
+                };
                 tree["items"].as_array().into_iter().flatten()
             })
             .filter_map(|item| item["id"].as_str())
@@ -157,9 +161,13 @@ fn timeline_scrolls_without_page_controls_and_searches_unloaded_turns() {
     send(&mut input, "winc/scrolled", near.clone());
     visible(&mut reader, 1, 357);
     send(&mut input, "winc/scrolled", near.clone());
-    send(&mut input, "winc/change", json!({
-        "id":"row:archive:open:t0301","property":"expanded","item":"open:t0321","value":true
-    }));
+    send(
+        &mut input,
+        "winc/change",
+        json!({
+            "id":"row:archive:open:t0301","property":"expanded","item":"open:t0321","value":true
+        }),
+    );
     let expanded = visible(&mut reader, 1, 357);
     assert!(expanded.contains("File0321.vue"));
     assert!(expanded.contains("restore:open:t0321"));

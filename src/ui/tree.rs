@@ -26,7 +26,12 @@ pub(super) struct Window {
 
 impl Default for Window {
     fn default() -> Self {
-        Self { start: 0, len: INITIAL, more: false, append: false }
+        Self {
+            start: 0,
+            len: INITIAL,
+            more: false,
+            append: false,
+        }
     }
 }
 

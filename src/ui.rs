@@ -152,7 +152,11 @@ fn notify_windows() -> Result<()> {
 
 impl View {
     fn capacity(&self) -> usize {
-        if self.render_limit.unwrap_or(0) >= 4 * 1024 * 1024 { 5000 } else { 500 }
+        if self.render_limit.unwrap_or(0) >= 4 * 1024 * 1024 {
+            5000
+        } else {
+            500
+        }
     }
 
     fn render(&mut self, tx: &Sender<Value>) -> Result<()> {
@@ -276,16 +280,23 @@ impl View {
                 if std::mem::take(&mut window.append) && !self.turns.is_empty() {
                     let offset = self.turns.len() - 1;
                     let mut batch = history::list_range(
-                        &p.db, &self.query, window.start + offset, window.len + 1 - offset
+                        &p.db,
+                        &self.query,
+                        window.start + offset,
+                        window.len + 1 - offset,
                     )?;
-                    if batch.first().is_some_and(|turn| turn.id == self.turns[offset].id) {
+                    if batch
+                        .first()
+                        .is_some_and(|turn| turn.id == self.turns[offset].id)
+                    {
                         self.turns.pop();
                         self.turns.append(&mut batch);
                         reload = false;
                     }
                 }
                 if reload {
-                    self.turns = history::list_range(&p.db, &self.query, window.start, window.len + 1)?;
+                    self.turns =
+                        history::list_range(&p.db, &self.query, window.start, window.len + 1)?;
                 }
                 if self.turns.is_empty() && window.start != 0 {
                     // 另一个窗口清理历史后，原来的位置可能已经不存在。
@@ -307,7 +318,9 @@ impl View {
                     }
                     let visible: Vec<_> = self.turns.iter().collect();
                     nodes.push(self.tree.render(&p.db, &visible)?);
-                    if (self.manual_scroll || self.tree.window.len >= capacity) && self.tree.window.more {
+                    if (self.manual_scroll || self.tree.window.len >= capacity)
+                        && self.tree.window.more
+                    {
                         nodes.push(button("older", "载入更早记录"));
                     }
                 }
