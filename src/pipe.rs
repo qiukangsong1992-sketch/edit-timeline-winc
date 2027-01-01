@@ -172,7 +172,9 @@ impl Router {
             let Err(error) = result else { return Ok(()) };
             // 身份校验、事件处理等错误不能重发。主进程在应答前退出时，
             // 重选后重发同一个事件，已提交的操作由 done 表去重。
-            if !error.downcast_ref::<io::Error>().is_some_and(transient_pipe_error)
+            if !error
+                .downcast_ref::<io::Error>()
+                .is_some_and(transient_pipe_error)
                 || Instant::now() >= deadline
             {
                 if !crate::project_open(&crate::workspace(&root)?)?
@@ -182,7 +184,9 @@ impl Router {
                 }
                 return Err(error);
             }
-            thread::sleep(Duration::from_millis(8).min(deadline.saturating_duration_since(Instant::now())));
+            thread::sleep(
+                Duration::from_millis(8).min(deadline.saturating_duration_since(Instant::now())),
+            );
         }
     }
 }
@@ -190,8 +194,11 @@ impl Router {
 fn transient_pipe_error(error: &io::Error) -> bool {
     matches!(
         error.kind(),
-        ErrorKind::BrokenPipe | ErrorKind::UnexpectedEof | ErrorKind::NotFound
-            | ErrorKind::ConnectionReset | ErrorKind::ConnectionAborted
+        ErrorKind::BrokenPipe
+            | ErrorKind::UnexpectedEof
+            | ErrorKind::NotFound
+            | ErrorKind::ConnectionReset
+            | ErrorKind::ConnectionAborted
     ) || matches!(error.raw_os_error(), Some(32 | 33 | 231 | 232 | 233))
 }
 
@@ -313,8 +320,9 @@ impl Registration {
                 Ok(_) => return Ok(Self(path)),
                 // Windows 上旧登记文件可能仍被读取，替换会短暂返回
                 // ACCESS_DENIED / SHARING_VIOLATION / LOCK_VIOLATION。
-                Err(err) if matches!(err.error.raw_os_error(), Some(5 | 32 | 33))
-                    && Instant::now() < deadline =>
+                Err(err)
+                    if matches!(err.error.raw_os_error(), Some(5 | 32 | 33))
+                        && Instant::now() < deadline =>
                 {
                     // 保留主锁和同一份临时文件，避免重选、重建管道或暴露半份凭据。
                     file = err.file;
@@ -424,12 +432,10 @@ impl Receiver {
         self.sender
             .send(Request { event, reply })
             .map_err(|_| io::Error::from(ErrorKind::BrokenPipe))?;
-        result
-            .recv_timeout(remaining)
-            .map_err(|err| match err {
-                mpsc::RecvTimeoutError::Timeout => io::Error::from(ErrorKind::TimedOut),
-                mpsc::RecvTimeoutError::Disconnected => io::Error::from(ErrorKind::BrokenPipe),
-            })?
+        result.recv_timeout(remaining).map_err(|err| match err {
+            mpsc::RecvTimeoutError::Timeout => io::Error::from(ErrorKind::TimedOut),
+            mpsc::RecvTimeoutError::Disconnected => io::Error::from(ErrorKind::BrokenPipe),
+        })?
     }
 
     fn start(
