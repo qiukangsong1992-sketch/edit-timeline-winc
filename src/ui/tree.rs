@@ -12,41 +12,47 @@ use std::collections::HashMap;
 
 const INITIAL: usize = 100;
 const BATCH: usize = 50;
-// Winc 对单页节点和消息大小有上限。滚动很长的历史时保留重叠区，
-// 让宿主按稳定的行 ID 保持滚动位置，避免将数千行反复发送。
-const MAX_TURNS: usize = 300;
+// 每个独立的回合行包含树、横排和恢复按钮。更早的折叠行共用原生树，
+// 只在展开后显示完整操作，追加时不移除上方的行。
+const RICH_TURNS: usize = 300;
 const FILES_PER_TURN: usize = 15;
 
 pub(super) struct Window {
     pub start: usize,
     pub len: usize,
     pub more: bool,
-    pub waiting_for_scroll: bool,
+    pub append: bool,
 }
 
 impl Default for Window {
     fn default() -> Self {
-        Self {
-            start: 0,
-            len: INITIAL,
-            more: false,
-            waiting_for_scroll: false,
-        }
+        Self { start: 0, len: INITIAL, more: false, append: false }
     }
 }
 
 impl Window {
-    pub fn older(&mut self) {
-        if self.len < MAX_TURNS {
+    // 同时受 Winc 页面节点、树项和消息大小的约束。达到安全上限后
+    // 由用户主动切换历史范围，滚动过程中不替换已读内容。
+    pub fn older(&mut self, capacity: usize) {
+        if self.len < capacity {
             self.len += BATCH;
+            self.append = true;
         } else {
-            self.start += BATCH;
+            self.start += capacity;
+            self.len = INITIAL;
         }
     }
 
-    pub fn newer(&mut self) {
-        self.start = self.start.saturating_sub(BATCH);
-        self.waiting_for_scroll = false;
+    pub fn newer(&mut self, capacity: usize) {
+        self.start = self.start.saturating_sub(capacity);
+        self.len = INITIAL;
+    }
+}
+
+fn push_archive(rows: &mut Vec<Value>, items: &mut Vec<Value>) {
+    if let Some(first) = items.first() {
+        let id = format!("row:archive:{}", first["id"].as_str().unwrap());
+        rows.push(json!({"type":"tree","id":id,"items":std::mem::take(items)}));
     }
 }
 
@@ -59,7 +65,6 @@ pub(super) struct Tree {
     // 不同回合可以同时展开，文件翻页互不影响。
     file_offsets: HashMap<String, usize>,
     file_step: usize,
-    row_ids: Vec<String>,
     targets: HashMap<String, Target>,
     // 只缓存可见行的统计结果，不保存解压后的正文。任一快照变化都会产生新的键。
     counts: HashMap<(Option<String>, Option<String>), String>,
@@ -188,7 +193,7 @@ impl Tree {
         let before = history::text(db, &change.before)?;
         let after = history::text(db, &change.after)?;
         let value = line_counts(&before, &after);
-        if self.counts.len() >= 2 * MAX_TURNS {
+        if self.counts.len() >= 2 * RICH_TURNS {
             self.counts.clear();
         }
         self.counts.insert(key, value.clone());
@@ -199,20 +204,7 @@ impl Tree {
         self.targets.get(id)
     }
 
-    // Winc 距底部一屏时发出 nearEnd。用旧列表倒数约两屏的位置作锚点，
-    // 只在宿主未保留该行时把它移回视口，不改变焦点和选中状态。
-    pub fn scroll_anchor(&self, height: f64) -> Option<String> {
-        let rows = (2.0 * height / 28.0).floor() as usize;
-        let index = self.row_ids.len().checked_sub(rows.max(1))?;
-        self.row_ids.get(index).cloned()
-    }
-
-    pub fn contains_row(&self, id: &str) -> bool {
-        self.row_ids.iter().any(|row| row == id)
-    }
-
-    fn entry(&mut self, id: &str, mut item: Value) -> Value {
-        self.row_ids.push(id.to_owned());
+    fn entry(&self, id: &str, mut item: Value) -> Value {
         item["id"] = json!(id);
         json!({
             "type":"tree", "id":format!("row:{id}"),
@@ -293,7 +285,6 @@ impl Tree {
 
     pub fn render(&mut self, db: &Connection, turns: &[&Turn]) -> Result<Value> {
         self.targets.clear();
-        self.row_ids.clear();
         let today = Local::now().date_naive();
         let mut dated = Vec::new();
         for turn in turns {
@@ -314,9 +305,11 @@ impl Tree {
                     .unwrap_or(self.window.start == 0 && turn.id == turns[0].id)
             })
             .count();
-        self.file_step = FILES_PER_TURN.min(MAX_TURNS / open_count.max(1)).max(1);
+        self.file_step = FILES_PER_TURN.min(RICH_TURNS / open_count.max(1)).max(1);
 
         let mut rows = vec![];
+        let mut archive = Vec::new();
+        let mut index = 0;
         for group in dated.chunk_by(|a, b| a.0.date_naive() == b.0.date_naive()) {
             let date = group[0].0.date_naive();
             let label = if date == today {
@@ -340,6 +333,7 @@ impl Tree {
             }
 
             for (stamp, turn) in group {
+                index += 1;
                 let id = format!("open:{}", turn.id);
                 let expanded = self
                     .expanded
@@ -348,6 +342,15 @@ impl Tree {
                     .unwrap_or(self.window.start == 0 && turn.id == turns[0].id);
                 let count = turn.files.len();
                 let title = summary(&turn.prompt);
+                if index > RICH_TURNS && !expanded {
+                    archive.push(json!({
+                        "id":id, "icon":"winc:generate", "expandable":true,
+                        "text":format!("{}  {title}",stamp.format("%H:%M")),
+                        "count":count, "expanded":false
+                    }));
+                    continue;
+                }
+                push_archive(&mut rows, &mut archive);
                 let heading = self.entry(
                     &id,
                     json!({
@@ -384,6 +387,7 @@ impl Tree {
                     }));
                 }
             }
+            push_archive(&mut rows, &mut archive);
         }
         Ok(json!({"type":"box", "gap":0, "children":rows}))
     }
@@ -397,7 +401,7 @@ mod tests {
     fn collapsed_turns_skip_stats_and_keep_their_own_state() {
         let db = Connection::open_in_memory().unwrap();
         let mut tree = Tree::default();
-        let records: Vec<_> = (0..MAX_TURNS)
+        let records: Vec<_> = (0..RICH_TURNS)
             .map(|n| Turn {
                 id: format!("{n:064}"),
                 time: Local::now().timestamp_millis(),
@@ -419,13 +423,13 @@ mod tests {
         tree.expanded.insert(format!("open:{}", turns[0].id), false);
         tree.render(&db, &turns).unwrap();
         assert!(tree.counts.is_empty());
-        assert_eq!(tree.targets.len(), MAX_TURNS);
+        assert_eq!(tree.targets.len(), RICH_TURNS);
         for turn in &turns {
             tree.expanded.insert(format!("open:{}", turn.id), true);
         }
         let rows = tree.render(&db, &turns).unwrap();
         assert_eq!(tree.counts.len(), 1);
-        assert_eq!(tree.targets.len(), 2 * MAX_TURNS);
+        assert_eq!(tree.targets.len(), 2 * RICH_TURNS);
         assert!(rows.to_string().contains("下一组文件"));
         assert!(serde_json::to_vec(&rows).unwrap().len() < 4 * 1024 * 1024);
     }

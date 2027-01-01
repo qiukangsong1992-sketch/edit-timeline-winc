@@ -115,7 +115,11 @@ fn timeline_scrolls_without_page_controls_and_searches_unloaded_turns() {
             .iter()
             .filter_map(|node| node["children"].as_array())
             .flatten()
-            .filter_map(|row| row["children"][0]["items"][0]["id"].as_str())
+            .flat_map(|row| {
+                let tree = if row["type"] == "tree" { row } else { &row["children"][0] };
+                tree["items"].as_array().into_iter().flatten()
+            })
+            .filter_map(|item| item["id"].as_str())
             .filter(|id| id.starts_with("open:t"))
             .map(str::to_owned)
             .collect();
@@ -149,19 +153,17 @@ fn timeline_scrolls_without_page_controls_and_searches_unloaded_turns() {
         assert!(visible(&mut reader, 1, last).contains("File0082.vue"));
     }
     send(&mut input, "winc/scrolled", near.clone());
-    assert!(visible(&mut reader, 51, 350).contains("载入较新记录"));
-    let anchor = reply(&mut reader, "winc/reveal");
-    assert!(anchor["id"].as_str().unwrap().starts_with("row:open:t"));
-    // 等长窗口移动后，布局再次报告接近底部时，不能连续跳过多个批次。
+    assert!(visible(&mut reader, 1, 350).contains("row:archive:open:t0301"));
     send(&mut input, "winc/scrolled", near.clone());
-    send(&mut input, "winc/click", json!({"id":"reload"}));
-    visible(&mut reader, 51, 350);
-    send(&mut input, "winc/scrolled", json!({"page":"timeline","tab":42,"nearEnd":false}));
+    visible(&mut reader, 1, 357);
     send(&mut input, "winc/scrolled", near.clone());
-    visible(&mut reader, 101, 357);
-    send(&mut input, "winc/scrolled", near.clone());
-    send(&mut input, "winc/click", json!({"id":"newer"}));
-    assert!(visible(&mut reader, 51, 350).contains("File0082.vue"));
+    send(&mut input, "winc/change", json!({
+        "id":"row:archive:open:t0301","property":"expanded","item":"open:t0321","value":true
+    }));
+    let expanded = visible(&mut reader, 1, 357);
+    assert!(expanded.contains("File0321.vue"));
+    assert!(expanded.contains("restore:open:t0321"));
+    assert!(expanded.contains("File0082.vue"));
 
     send(
         &mut input,

@@ -133,7 +133,6 @@ struct View {
     query: String,
     manual_scroll: bool,
     render_limit: Option<usize>,
-    reveal_request: Option<u64>,
     tree: tree::Tree,
     probe: Probe,
     show_guide: bool,
@@ -152,10 +151,15 @@ fn notify_windows() -> Result<()> {
 }
 
 impl View {
+    fn capacity(&self) -> usize {
+        if self.render_limit.unwrap_or(0) >= 4 * 1024 * 1024 { 5000 } else { 500 }
+    }
+
     fn render(&mut self, tx: &Sender<Value>) -> Result<()> {
         let Some(page) = &self.page else {
             return Ok(());
         };
+        let capacity = self.capacity();
         let mut nodes = vec![];
         if let Some(p) = &self.project {
             let count = history::count(&p.db)?;
@@ -266,7 +270,23 @@ impl View {
                 }
                 // 多读一条判断是否还有记录。更早的回合不参与本次渲染或行数统计。
                 let window = &mut self.tree.window;
-                self.turns = history::list_range(&p.db, &self.query, window.start, window.len + 1)?;
+                // 滚动时只读下一批和一条重叠记录。若期间插入或清理了历史，
+                // 先重新按时间排序，避免同一个回合出现在两个位置。
+                let mut reload = true;
+                if std::mem::take(&mut window.append) && !self.turns.is_empty() {
+                    let offset = self.turns.len() - 1;
+                    let mut batch = history::list_range(
+                        &p.db, &self.query, window.start + offset, window.len + 1 - offset
+                    )?;
+                    if batch.first().is_some_and(|turn| turn.id == self.turns[offset].id) {
+                        self.turns.pop();
+                        self.turns.append(&mut batch);
+                        reload = false;
+                    }
+                }
+                if reload {
+                    self.turns = history::list_range(&p.db, &self.query, window.start, window.len + 1)?;
+                }
                 if self.turns.is_empty() && window.start != 0 {
                     // 另一个窗口清理历史后，原来的位置可能已经不存在。
                     *window = tree::Window::default();
@@ -287,7 +307,7 @@ impl View {
                     }
                     let visible: Vec<_> = self.turns.iter().collect();
                     nodes.push(self.tree.render(&p.db, &visible)?);
-                    if self.manual_scroll && self.tree.window.more {
+                    if (self.manual_scroll || self.tree.window.len >= capacity) && self.tree.window.more {
                         nodes.push(button("older", "载入更早记录"));
                     }
                 }
@@ -304,6 +324,7 @@ impl View {
     }
 
     fn click(&mut self, id: &str, item: &str, tx: Sender<Value>) -> Result<()> {
+        let capacity = self.capacity();
         let Some(p) = &mut self.project else {
             return Ok(());
         };
@@ -397,8 +418,8 @@ impl View {
                 };
                 send("winc/notify", json!({"message":notice}), None)?;
             }
-            "older" if self.tree.window.more => self.tree.window.older(),
-            "newer" => self.tree.window.newer(),
+            "older" if self.tree.window.more => self.tree.window.older(capacity),
+            "newer" => self.tree.window.newer(capacity),
             _ if id.starts_with("later:") || id.starts_with("earlier:") => {
                 self.tree.switch_files(id);
             }
@@ -472,16 +493,6 @@ impl View {
     }
 
     fn handle(&mut self, msg: Value, tx: Sender<Value>) -> Result<()> {
-        if self.reveal_request.is_some() && msg["id"].as_u64() == self.reveal_request {
-            self.reveal_request = None;
-            if msg.get("error").is_some() && self.tree.window.waiting_for_scroll {
-                // 侧栏没有焦点时 Winc 可能拒绝定位，回到原范围，避免跳过记录。
-                self.tree.window.newer();
-                self.manual_scroll = true;
-                return self.render(&tx);
-            }
-            return Ok(());
-        }
         if let Some(error) = msg["error"]["message"].as_str() {
             return send("winc/notify", json!({"message":error}), None);
         }
@@ -520,14 +531,6 @@ impl View {
                 self.page = Some(args.clone());
                 self.probe.retry();
             }
-            "winc/pageResized" | "winc/pageMoved" => {
-                if let Some(page) = &mut self.page {
-                    if args["page"] == page["page"] && args["tab"] == page["tab"] {
-                        page["height"] = args["height"].clone();
-                    }
-                }
-                return Ok(());
-            }
             "winc/scrolled" => {
                 // Winc 首次布局和追加后也会报告位置。非当前侧栏、设置页和末尾不再刷屏。
                 let Some(page) = &self.page else {
@@ -535,39 +538,18 @@ impl View {
                 };
                 if args["page"] != page["page"]
                     || args["tab"] != page["tab"]
-                    || self.manual_scroll
+                    || args["nearEnd"] != true
                     || self.settings.is_some()
+                    || self.tree.window.len >= self.capacity()
+                    || !self.tree.window.more
                 {
                     return Ok(());
                 }
-                if args["nearEnd"] == false {
-                    self.tree.window.waiting_for_scroll = false;
-                    return Ok(());
-                }
-                if args["nearEnd"] != true || !self.tree.window.more || self.tree.window.waiting_for_scroll {
-                    return Ok(());
-                }
-                let previous = self.tree.window.start;
-                self.tree.window.older();
-                // 快速滚动时 Winc 暂停自动锚定。等长替换后如果不校正，
-                // 同一个滚轮动作会连续收到 nearEnd，直接跳过多批记录。
-                if self.tree.window.start != previous {
-                    let anchor = self.tree.scroll_anchor(page["height"].as_f64().unwrap_or(700.0));
-                    self.render(&tx)?;
-                    if let Some(key) = anchor.filter(|key| self.tree.contains_row(key)) {
-                        self.tree.window.waiting_for_scroll = true;
-                        self.request += 1;
-                        self.reveal_request = Some(self.request);
-                        send("winc/reveal", json!({
-                            "page":args["page"],"tab":args["tab"],"id":format!("row:{key}")
-                        }), Some(self.request))?;
-                    }
-                    return Ok(());
-                }
+                let capacity = self.capacity();
+                self.tree.window.older(capacity);
             }
             "winc/pageClosed" => {
                 self.page = None;
-                self.reveal_request = None;
                 self.turns.clear();
                 self.tree.window = tree::Window::default();
                 self.tree.selected.clear();
