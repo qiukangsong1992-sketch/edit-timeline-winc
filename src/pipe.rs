@@ -21,7 +21,7 @@ use std::{
         mpsc, Arc,
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tempfile::NamedTempFile;
 use tokio::{
@@ -86,7 +86,7 @@ impl Router {
         })
     }
 
-    fn elect(&mut self, root: &Path) -> Result<bool> {
+    fn elect(&mut self, root: &Path, deadline: Instant) -> Result<bool> {
         // Winc 退出后多个连接仍可能同时收到事件。此时没有服务端，不能把
         // 其他连接短暂持有的选举锁当成已就绪的接收器。
         let endpoint = self.dir.join("endpoint.json");
@@ -127,6 +127,7 @@ impl Router {
             file,
             self.mapping.clone(),
             editor,
+            deadline,
         )?);
         Ok(true)
     }
@@ -138,72 +139,66 @@ impl Router {
         let Some(root) = terminal::enabled_root(&cwd)? else {
             return Ok(());
         };
-        for attempt in 0..2 {
-            if !self.elect(&root)? {
+        // 一次 Hook 只用一个等待期限。旧管道失效时，锁可能还在释放，
+        // 也可能有别的连接刚抢到锁、尚未发布自己的管道。
+        let deadline = Instant::now() + Duration::from_secs(4);
+        let mut payload = None;
+        loop {
+            if !self.elect(&root, deadline)? {
                 return Ok(());
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(io::Error::from(ErrorKind::TimedOut).into());
             }
             let result = if let Some(leader) = &self.leader {
-                leader.submit(event.clone())
-            } else {
-                let data = serde_json::to_vec(&event)?;
-                ensure!(data.len() <= MAX_INPUT, "Hook 输入过大");
-                self.runtime.block_on(forward(&self.dir, &data))
-            };
-            if result.is_err()
-                && !crate::project_open(&crate::workspace(&root)?)?
-                && terminal::running_editor().is_none()
-            {
-                // 最后一个窗口恰好在发送期间关闭，停止记录且不再唤起主进程。
-                return Ok(());
-            }
-            match &result {
-                Err(e)
-                    if attempt == 0
-                        && e.downcast_ref::<io::Error>().is_some_and(|err| {
-                            matches!(
-                                err.kind(),
-                                ErrorKind::BrokenPipe
-                                    | ErrorKind::UnexpectedEof
-                                    | ErrorKind::NotFound
-                                    | ErrorKind::ConnectionReset
-                                    | ErrorKind::ConnectionAborted
-                            )
-                        }) =>
-                {
-                    // 主进程在应答前退出。重新竞争一次，已提交的操作由 done 表去重。
-                    thread::sleep(Duration::from_millis(10));
+                let result = leader.submit(event.clone(), remaining);
+                // 已交给存活的本地接收器时，直接返回采集结果，不重试业务错误。
+                if !leader.sender.is_closed() {
+                    return result;
                 }
-                _ => return result,
+                result
+            } else {
+                let data = match &payload {
+                    Some(data) => data,
+                    None => {
+                        let data = serde_json::to_vec(&event)?;
+                        ensure!(data.len() <= MAX_INPUT, "Hook 输入过大");
+                        payload.insert(data)
+                    }
+                };
+                self.runtime.block_on(forward(&self.dir, data, remaining))
+            };
+            let Err(error) = result else { return Ok(()) };
+            // 身份校验、事件处理等错误不能重发。主进程在应答前退出时，
+            // 重选后重发同一个事件，已提交的操作由 done 表去重。
+            if !error.downcast_ref::<io::Error>().is_some_and(transient_pipe_error)
+                || Instant::now() >= deadline
+            {
+                if !crate::project_open(&crate::workspace(&root)?)?
+                    && terminal::running_editor().is_none()
+                {
+                    return Ok(());
+                }
+                return Err(error);
             }
+            thread::sleep(Duration::from_millis(8).min(deadline.saturating_duration_since(Instant::now())));
         }
-        unreachable!()
     }
 }
 
-async fn forward(dir: &Path, data: &[u8]) -> Result<()> {
-    timeout(Duration::from_secs(4), async {
-        let mut attempts = 0;
-        let (mut pipe, ep) = loop {
-            let registered = fs::read(dir.join("endpoint.json"));
-            if let Ok(raw) = registered {
-                let ep: Endpoint = serde_json::from_slice(&raw)?;
-                match ClientOptions::new().open(ep.path()) {
-                    Ok(pipe) => break (pipe, ep),
-                    Err(e) if e.kind() == ErrorKind::NotFound || e.raw_os_error() == Some(231) => {}
-                    Err(e) => return Err(e.into()),
-                }
-            }
-            // 等待并发选出的主进程发布管道。若锁已经空闲，立即返回重选。
-            attempts += 1;
-            if attempts == 3 {
-                let lock = File::options().write(true).open(dir.join("owner.lock"))?;
-                if lock.try_lock().is_ok() {
-                    return Err(io::Error::from(ErrorKind::NotFound).into());
-                }
-            }
-            ensure!(attempts <= 125, "等待共享采集器超时");
-            sleep(Duration::from_millis(3)).await;
-        };
+fn transient_pipe_error(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        ErrorKind::BrokenPipe | ErrorKind::UnexpectedEof | ErrorKind::NotFound
+            | ErrorKind::ConnectionReset | ErrorKind::ConnectionAborted
+    ) || matches!(error.raw_os_error(), Some(32 | 33 | 231 | 232 | 233))
+}
+
+async fn forward(dir: &Path, data: &[u8], remaining: Duration) -> Result<()> {
+    timeout(remaining, async {
+        let ep: Endpoint = serde_json::from_slice(&fs::read(dir.join("endpoint.json"))?)?;
+        let mut pipe = ClientOptions::new().open(ep.path())?;
         let mut greeting = [0; 32];
         pipe.read_exact(&mut greeting).await?;
         ensure!(greeting == ep.server, "接收端身份不匹配");
@@ -212,7 +207,8 @@ async fn forward(dir: &Path, data: &[u8]) -> Result<()> {
         pipe.write_all(data).await?;
         // PreToolUse 必须等到旧内容就绪，Codex 才能继续修改文件。
         let ok = pipe.read_u8().await?;
-        pipe.write_u8(1).await?;
+        // 已收到明确结果后，即使对端在最后的确认前退出也无需再次投递。
+        let _ = pipe.write_u8(1).await;
         ensure!(ok == 1, "本次采集未完成");
         Ok(())
     })
@@ -307,6 +303,29 @@ struct Request {
     reply: mpsc::Sender<Result<()>>,
 }
 
+impl Registration {
+    async fn publish(dir: &Path, ep: &Endpoint, deadline: Instant) -> Result<Self> {
+        let path = dir.join("endpoint.json");
+        let mut file = NamedTempFile::new_in(dir)?;
+        file.write_all(&serde_json::to_vec(ep)?)?;
+        loop {
+            match file.persist(&path) {
+                Ok(_) => return Ok(Self(path)),
+                // Windows 上旧登记文件可能仍被读取，替换会短暂返回
+                // ACCESS_DENIED / SHARING_VIOLATION / LOCK_VIOLATION。
+                Err(err) if matches!(err.error.raw_os_error(), Some(5 | 32 | 33))
+                    && Instant::now() < deadline =>
+                {
+                    // 保留主锁和同一份临时文件，避免重选、重建管道或暴露半份凭据。
+                    file = err.file;
+                    sleep(Duration::from_millis(15)).await;
+                }
+                Err(err) => return Err(err.error).context("发布时间线管道失败"),
+            }
+        }
+    }
+}
+
 impl Drop for Registration {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.0);
@@ -321,12 +340,10 @@ async fn listen(
     stopped: Arc<AtomicBool>,
     ready: mpsc::Sender<Result<()>>,
     mut local: queue::UnboundedReceiver<Request>,
+    deadline: Instant,
 ) -> Result<()> {
     let mut journal = Journal::attach(&mapping, owner)?;
-    let mut projects = journal.load().unwrap_or_else(|_| {
-        journal.clear();
-        Projects::new()
-    });
+    let mut projects = journal.load().context("恢复进行中的补丁失败")?;
     for state in projects.values_mut() {
         state.expire_memory();
     }
@@ -337,6 +354,13 @@ async fn listen(
         stopped: stopped.clone(),
         manual_only,
     };
+    let ep = Endpoint::new()?;
+    let mut pipe = ServerOptions::new()
+        .first_pipe_instance(true)
+        .reject_remote_clients(true)
+        .max_instances(1)
+        .create(ep.path())?;
+    let _registration = Registration::publish(&dir, &ep, deadline).await?;
     let closed = editor
         .map(|editor| terminal::watch_editor(editor, stopped))
         .transpose()?;
@@ -348,18 +372,9 @@ async fn listen(
             None => std::future::pending::<()>().await,
         }
     });
-    let ep = Endpoint::new()?;
-    let mut pipe = ServerOptions::new()
-        .first_pipe_instance(true)
-        .reject_remote_clients(true)
-        .max_instances(1)
-        .create(ep.path())?;
-    let mut file = NamedTempFile::new_in(&dir)?;
-    file.write_all(&serde_json::to_vec(&ep)?)?;
-    let path = dir.join("endpoint.json");
-    file.persist(&path)?;
-    let _registration = Registration(path);
-    let _ = ready.send(Ok(()));
+    if ready.send(Ok(())).is_err() {
+        return Ok(());
+    }
 
     let mut cleanup = tokio::time::interval(Duration::from_secs(60));
     cleanup.tick().await;
@@ -404,13 +419,13 @@ struct Receiver {
 }
 
 impl Receiver {
-    fn submit(&self, event: Value) -> Result<()> {
+    fn submit(&self, event: Value, remaining: Duration) -> Result<()> {
         let (reply, result) = mpsc::channel();
         self.sender
             .send(Request { event, reply })
             .map_err(|_| io::Error::from(ErrorKind::BrokenPipe))?;
         result
-            .recv_timeout(Duration::from_secs(4))
+            .recv_timeout(remaining)
             .map_err(|err| match err {
                 mpsc::RecvTimeoutError::Timeout => io::Error::from(ErrorKind::TimedOut),
                 mpsc::RecvTimeoutError::Disconnected => io::Error::from(ErrorKind::BrokenPipe),
@@ -422,6 +437,7 @@ impl Receiver {
         owner: File,
         mapping: Arc<OwnedHandle>,
         editor: Option<OwnedHandle>,
+        deadline: Instant,
     ) -> Result<Self> {
         let (send, ready) = mpsc::channel();
         let (sender, local) = queue::unbounded_channel();
@@ -436,12 +452,13 @@ impl Receiver {
                 stopped,
                 send.clone(),
                 local,
+                deadline,
             ));
             if let Err(error) = result {
                 let _ = send.send(Err(error));
             }
         });
-        ready.recv()??;
+        ready.recv_timeout(deadline.saturating_duration_since(Instant::now()))??;
         Ok(Self { sender, worker })
     }
 }

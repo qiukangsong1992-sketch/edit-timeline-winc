@@ -64,7 +64,13 @@ fn reply(mut request: Value, channel: &str, router: &mut crate::pipe::Router) ->
                 return Some(error(&id, -32602, "不支持的事件"));
             }
             // 同步返回，确保 PreToolUse 已采集旧内容。错误不回显原始输入或本地路径。
-            if router.dispatch(event).is_err() {
+            if let Err(err) = router.dispatch(event) {
+                // 仅记录错误类别，便于区分 Windows 资源占用与接管超时。
+                if let Some(io) = err.downcast_ref::<std::io::Error>() {
+                    eprintln!("edit-timeline-codex · {:?} · OS {:?}", io.kind(), io.raw_os_error());
+                } else if err.is::<std::sync::mpsc::RecvTimeoutError>() || err.is::<tokio::time::error::Elapsed>() {
+                    eprintln!("edit-timeline-codex · 等待接收器失败");
+                }
                 json!({"isError":true,"content":[{"type":"text","text":"时间线采集失败，请检查 Winc 和 Hook 设置"}]})
             } else {
                 json!({"content":[{"type":"text","text":"{}"}]})

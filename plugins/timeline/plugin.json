@@ -5,7 +5,7 @@
   "id": "karson1992.edit-timeline",
   "name": "edit-timeline-codex",
   "description": "Winc 运行时通过 MCP 按需采集 Codex 的 apply_patch 改动。多个项目共用一个采集端。",
-  "version": "0.1.4-beta.5",
+  "version": "0.1.4-beta.6",
   "license": "MIT",
   "winc": ">=0.4.0",
   "categories": [

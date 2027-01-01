@@ -320,6 +320,65 @@ fn second_connection_recovers_pending_patch_after_leader_is_killed() {
     wait_for_exit(&dir);
 }
 
+fn recover_while_contended(block_registration: bool) {
+    use std::os::windows::fs::OpenOptionsExt;
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    let dir = setup(home);
+    let editor = open_editor(home);
+    let mut leader = common::Client::start(home);
+    let mut clients = [common::Client::start(home), common::Client::start(home)];
+    for (client, session) in clients.iter_mut().zip(["left", "right"]) {
+        send(&mut leader, home, session, "UserPromptSubmit", "apply_patch");
+        send(client, home, session, "PreToolUse", "apply_patch");
+        fs::write(home.join("demo").join(format!("{session}.txt")), session).unwrap();
+    }
+    let registration = endpoint(&dir);
+    drop(leader);
+    // 分别模拟旧登记文件不允许替换、旧主锁延迟释放。两次都保留旧管道地址。
+    let guard = if block_registration {
+        fs::File::options().read(true).share_mode(3).open(&registration).unwrap()
+    } else {
+        let lock = fs::File::options().write(true).open(registration.with_file_name("owner.lock")).unwrap();
+        lock.try_lock().unwrap();
+        lock
+    };
+    let barrier = std::sync::Barrier::new(clients.len() + 1);
+    std::thread::scope(|scope| {
+        for (client, session) in clients.iter_mut().zip(["left", "right"]) {
+            let ready = &barrier;
+            scope.spawn(move || {
+                ready.wait();
+                send(client, home, session, "PostToolUse", "apply_patch");
+                send(client, home, session, "PostToolUse", "apply_patch");
+            });
+        }
+        barrier.wait();
+        sleep(Duration::from_millis(300));
+        drop(guard);
+    });
+    let active: serde_json::Value = serde_json::from_slice(&fs::read(endpoint(&dir)).unwrap()).unwrap();
+    assert!(clients.iter().any(|client| active["pid"] == client.pid()));
+    let db = rusqlite::Connection::open(dir.join("history.sqlite")).unwrap();
+    let (records, matching): (i64, i64) = db.query_row(
+        "SELECT count(*), count(DISTINCT CASE WHEN f.key=t.prompt || '.txt' THEN t.prompt END)
+         FROM turns t, json_each(t.files) f", [], |row| Ok((row.get(0)?, row.get(1)?))
+    ).unwrap();
+    assert_eq!((records, matching), (2, 2));
+    close_editor(editor);
+    wait_for_exit(&dir);
+}
+
+#[test]
+fn concurrent_takeover_waits_for_endpoint_reader() {
+    recover_while_contended(true);
+}
+
+#[test]
+fn concurrent_takeover_retries_delayed_owner_lock() {
+    recover_while_contended(false);
+}
+
 #[test]
 fn clear_between_pre_and_takeover_cannot_resurrect_a_record() {
     let temp = tempfile::tempdir().unwrap();
